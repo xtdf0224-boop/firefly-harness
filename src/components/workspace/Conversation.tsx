@@ -9,7 +9,7 @@ import { desktop } from '../../lib/desktop';
 import { duration, timeOfDay } from '../../lib/format';
 import { useReducedMotion } from '../../lib/hooks';
 import { PERSONA } from '../../lib/persona';
-import { isOpenRun, TOOL_STATUS } from '../../lib/status';
+import { isOpenRun, toolMeta } from '../../lib/status';
 import type { Agent, AppState, Message, ToolCall } from '../../lib/types';
 import { actions } from '../../state/actions';
 import { regenerate, stopReply } from '../../state/live';
@@ -281,7 +281,7 @@ function MessageActions({ text, canRetry, taskId }: { text: string; canRetry: bo
 
 const InlineTool = memo(function InlineTool({ call }: { call: ToolCall }) {
   const def = useApp((s) => s.tools.find((t) => t.id === call.tool));
-  const meta = TOOL_STATUS[call.status];
+  const meta = toolMeta(call);
   const Icon = meta.icon;
   const out = call.error?.message && !call.output ? call.error.message : call.output;
   return (

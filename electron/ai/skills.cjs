@@ -32,6 +32,8 @@ function unquote(v) {
   return t;
 }
 
+const descriptionContinuation = (line) => /^\s+\S/.test(line) && !/^\s*-\s+/.test(line) && !/^\s*[A-Za-z_][\w-]*:(?:\s|$)/.test(line);
+
 /** Parse `---` frontmatter: scalars, quoted strings, [a, b] lists, `- item` lists, `|` / `>` blocks. */
 function parseSkillMd(text) {
   const src = text.replace(/^﻿/, '').replace(/\r\n/g, '\n');
@@ -44,7 +46,7 @@ function parseSkillMd(text) {
     const kv = line.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
     if (!kv) continue;
     const key = kv[1];
-    let val = kv[2];
+    let val = key === 'description' ? kv[2].trim() : kv[2];
     if (val === '|' || val === '>' || val === '|-' || val === '>-') {
       const block = [];
       while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]) || lines[i + 1] === '')) block.push(lines[++i].trim());
@@ -52,11 +54,24 @@ function parseSkillMd(text) {
     } else if (val === '') {
       const items = [];
       while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1])) items.push(unquote(lines[++i].replace(/^\s*-\s+/, '')));
-      meta[key] = items.length ? items : '';
+      if (key === 'description' && !items.length) {
+        const continuation = [];
+        while (i + 1 < lines.length && descriptionContinuation(lines[i + 1])) continuation.push(lines[++i].trim());
+        meta[key] = continuation.join(' ');
+      } else meta[key] = items.length ? items : '';
     } else if (/^\[.*\]$/.test(val.trim())) {
       meta[key] = val.trim().slice(1, -1).split(',').map(unquote).filter(Boolean);
     } else {
-      meta[key] = unquote(val);
+      if (key === 'description') {
+        while (i + 1 < lines.length && descriptionContinuation(lines[i + 1])) val += ` ${lines[++i].trim()}`;
+      }
+      // Keep the small parser's existing strings for other fields (notably version), but do not let
+      // non-text YAML scalars masquerade as a description that agents can use.
+      if (key === 'description' && /^(?:null|~)$/i.test(val)) meta[key] = null;
+      else if (key === 'description' && /^(?:true|false)$/i.test(val)) meta[key] = val.toLowerCase() === 'true';
+      else if (key === 'description' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(val)) meta[key] = Number(val);
+      else if (key === 'description' && /^\{\s*[^{}]*:\s*[^{}]*\}$/.test(val)) meta[key] = {};
+      else meta[key] = unquote(val);
     }
   }
   return { meta, body: src.slice(m[0].length).trim() };
@@ -72,17 +87,23 @@ function describe(dir, folder, disabled) {
     text = fs.readFileSync(file, 'utf8');
   } catch { return { ...out, error: '没有 SKILL.md' }; }
   const { meta, body, error } = parseSkillMd(text);
+  const fromBody = meta.description == null || (typeof meta.description === 'string' && !meta.description.trim());
+  const description = fromBody
+    ? (body.split('\n').map((line) => line.replace(/^\s*#{1,6}(?:\s+|$)/, '').trim()).find(Boolean) || '').slice(0, 600)
+    : typeof meta.description === 'string' ? meta.description.slice(0, 600) : '';
   const modes = (Array.isArray(meta.modes) ? meta.modes : typeof meta.modes === 'string' && meta.modes ? [meta.modes] : ['chat', 'work'])
     .map((x) => String(x).toLowerCase()).filter((x) => x === 'chat' || x === 'work');
   return {
     ...out,
     name: typeof meta.name === 'string' && meta.name ? meta.name.slice(0, 64) : folder,
-    description: typeof meta.description === 'string' ? meta.description.slice(0, 600) : '',
+    description,
+    ...(!error && fromBody && description ? { descriptionFrom: 'body' } : {}),
     modes: modes.length ? modes : ['chat', 'work'],
     version: typeof meta.version === 'string' ? meta.version.slice(0, 20) : undefined,
     author: typeof meta.author === 'string' ? meta.author.slice(0, 60) : undefined,
     body: body.length > MAX_BODY_CHARS ? `${body.slice(0, MAX_BODY_CHARS)}\n…（正文过长，已截断）` : body,
-    error: error || (!meta.description ? 'SKILL.md 缺少 description（Agent 靠它判断什么时候用这个技能）' : undefined),
+    error: error || (!fromBody && typeof meta.description !== 'string' ? 'SKILL.md 的 description 必须是一段文字'
+      : !description ? 'SKILL.md 没有 description，正文也没有可用的非空行' : undefined),
   };
 }
 
@@ -160,7 +181,9 @@ function finishImport(src, name) {
     if (!fs.existsSync(path.join(src, 'SKILL.md'))) throw new Error('来源文件夹里找不到 SKILL.md 了（可能被移动或删除）。');
     scan(src);
     copyDir(src, staging);
-    if (!fs.existsSync(path.join(staging, 'SKILL.md'))) throw new Error('复制后没有得到 SKILL.md。');
+    scan(staging);
+    const checked = describe(staging, name, []);
+    if (checked.error) throw new Error(checked.error);
   } catch (e) {
     fs.rmSync(staging, { recursive: true, force: true });
     throw new Error(`导入失败，原来的技能没有改动：${e.message}`);

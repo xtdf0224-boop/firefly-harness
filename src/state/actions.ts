@@ -249,6 +249,9 @@ export const actions = {
       if (tool) tool.permission = permission;
     });
     const tool = store.get().tools.find((t) => t.id === toolId);
+    if (toolId === 'shell' && permission === 'auto') {
+      return feedback({ tone: 'warning', title: '「执行命令」已设为自动执行', body: '从下一次调用开始，命令不再逐条确认：能结束你开着的程序、联网下载安装、删除文件。想恢复，改回「需要确认」。' });
+    }
     feedback({ tone: 'info', title: '工具策略已更新', body: `「${tool?.name}」：${permission === 'auto' ? '自动执行' : permission === 'confirm' ? '需要确认' : '已禁用'}，从下一次调用开始生效。` });
   },
   setAgentEnabled(agentId: AgentId, enabled: boolean) {

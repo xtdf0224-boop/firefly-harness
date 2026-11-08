@@ -2,10 +2,10 @@
    rendered with icon + text, so colour is never the only signal. */
 import {
   Ban, CheckCircle2, Circle, CircleDot, CircleSlash, Clock3, Hand, Loader, PauseCircle, ShieldAlert, SkipForward,
-  XOctagon, type LucideIcon,
+  TriangleAlert, XOctagon, type LucideIcon,
 } from 'lucide-react';
 import type {
-  AgentActivity, ApprovalStatus, Risk, RunStatus, StepStatus, Tone, ToolCallStatus, ToolPermission,
+  AgentActivity, ApprovalStatus, Risk, RunStatus, StepStatus, Tone, ToolCall, ToolCallStatus, ToolPermission,
 } from './types';
 
 export interface StatusMeta {
@@ -44,8 +44,27 @@ export const TOOL_STATUS: Record<ToolCallStatus, StatusMeta> = {
   ok:        { label: '成功',     tone: 'success', icon: CheckCircle2 },
   error:     { label: '出错',     tone: 'danger',  icon: XOctagon },
   denied:    { label: '已拒绝',   tone: 'neutral', icon: Ban },
+  refused:   { label: '未执行',   tone: 'neutral', icon: CircleSlash },
   cancelled: { label: '已中止',   tone: 'neutral', icon: CircleSlash },
 };
+
+const WARNED = new Map<string, StatusMeta>();
+/** The chip of a call: its status, except that a success with a note (call.warn) is a warning that still says 成功
+ *  ("成功 · 有错误输出"): icon and text change too, so colour is not the only signal. */
+export function toolMeta(call: Pick<ToolCall, 'status' | 'warn'>): StatusMeta {
+  if (call.status !== 'ok' || !call.warn) return TOOL_STATUS[call.status];
+  let m = WARNED.get(call.warn);
+  if (!m) { m = { label: `${TOOL_STATUS.ok.label} · ${call.warn}`, tone: 'warning', icon: TriangleAlert }; WARNED.set(call.warn, m); }
+  return m;
+}
+
+/** The edge colour of a call's row: a failure, a question waiting or a success with a note stand out; a running call pulses. */
+export function toolAccent(call: Pick<ToolCall, 'status' | 'warn'>, paused = false): 'danger' | 'warning' | 'running' | 'paused' | undefined {
+  if (call.status === 'error') return 'danger';
+  if (call.status === 'awaiting' || (call.status === 'ok' && !!call.warn)) return 'warning';
+  if (call.status === 'running') return paused ? 'paused' : 'running';
+  return undefined;
+}
 
 export const APPROVAL_STATUS: Record<ApprovalStatus, StatusMeta> = {
   pending:  { label: '待确认', tone: 'warning', icon: ShieldAlert },

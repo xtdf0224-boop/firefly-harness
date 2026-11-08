@@ -195,6 +195,13 @@ export function loadState(now: number): AppState {
     }
     // Runs saved before the window became 1M.
     for (const run of Object.values(d.runs)) if (run.usage.contextLimit === 200_000) run.usage.contextLimit = 1_000_000;
+    // A call that never ran is stored as 'denied' with a mark (see slim): back to 'refused'.
+    for (const run of Object.values(d.runs)) {
+      for (const c of run.toolCalls) {
+        const marked = c as unknown as { refused?: unknown };
+        if (marked.refused === true) { c.status = 'refused'; delete marked.refused; }
+      }
+    }
     normalizeAfterLoad(d);
     syncPersonaAgent(d);
   });
@@ -206,15 +213,22 @@ let warned = false;
 
 const cut = (v: unknown, max: number) => (typeof v === 'string' && v.length > max ? `${v.slice(0, max)}\n…（保存时截断）` : v);
 
-/** A run as it is stored: long tool inputs and outputs are cut; `lean` also drops the bulky parts. */
-function slim(run: Run, lean: boolean): Run {
+/** A run as it is stored: long tool inputs and outputs are cut; `lean` also drops the bulky parts. A 'refused' call is stored as
+ *  'denied' with a mark (2.2.0 has no 'refused' and its row would crash on it if someone went back); loadState puts it back. */
+export function slim(run: Run, lean: boolean): Run {
+  const limit = lean ? 500 : 4000;
+  const inputValue = (key: string, value: unknown) => key === 'scripts' && Array.isArray(value)
+    ? value.map((s: unknown) => s && typeof s === 'object' && 'text' in s ? { ...s, text: cut(s.text, limit) } : s)
+    : cut(value, limit);
   return {
     ...run,
     terminal: lean ? [] : run.terminal,
+    approvals: run.approvals.map((a) => ({ ...a, preview: cut(a.preview, lean ? 2000 : 24000) as string })),
     toolCalls: run.toolCalls.map((c) => ({
       ...c,
-      input: Object.fromEntries(Object.entries(c.input ?? {}).map(([k, v]) => [k, cut(v, lean ? 500 : 4000)])),
-      output: cut(c.output, lean ? 500 : 4000) as string | undefined,
+      input: Object.fromEntries(Object.entries(c.input ?? {}).map(([k, v]) => [k, inputValue(k, v)])),
+      output: cut(c.output, limit) as string | undefined,
+      ...(c.status === 'refused' ? { status: 'denied' as const, refused: true } : {}),
     })),
     artifacts: lean ? run.artifacts.map((a) => ({ ...a, content: cut(a.content, 2000) as string })) : run.artifacts,
     plan: lean ? run.plan.map((st) => ({ ...st, result: cut(st.result, 4000) as string | undefined })) : run.plan,

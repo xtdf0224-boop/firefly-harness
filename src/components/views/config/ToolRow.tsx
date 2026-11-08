@@ -21,6 +21,9 @@ export function ToolRow({ tool, stat }: { tool: ToolDef; stat?: CallStat }) {
           <Badge tone="neutral">{tool.category}</Badge>
         </div>
         <p className="tools-row__desc">{tool.description}</p>
+        {tool.id === 'shell' && tool.permission === 'auto' && (
+          <p className="tools-row__warn">自动执行时，命令不再逐条问你：它能结束你开着的程序、联网下载安装软件、删除文件，权限和你的 Windows 账号一样。</p>
+        )}
       </div>
       <div className="tools-row__risk"><Badge tone={risk.tone} title={`风险等级：${risk.label}`}>{risk.label}</Badge></div>
       <div className="tools-row__policy">

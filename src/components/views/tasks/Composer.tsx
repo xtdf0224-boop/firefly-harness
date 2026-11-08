@@ -45,7 +45,7 @@ const ACCESS_OPTIONS: Array<{ value: WorkAccess; label: string; sub: string }> =
  *  `apiAgent`: a command-line task where an Agent with an API model of its own takes part (it works with the workbench's tools). */
 export function workHint(o: { cli: boolean; agentCli: boolean; apiAgent?: boolean; access: WorkAccess; driver?: Pick<(typeof DRIVERS)[DriverId], 'label' | 'approvals'> }) {
   // What an API model does in a read-only task (docs/API-TOOLS.md §4): web_search / web_fetch stay, by the tool policy.
-  const apiReads = '读取和搜索工作文件夹里的内容（读工作文件夹和技能文件夹以外的位置会先问你），也可能联网搜索、抓取网页';
+  const apiReads = '读取和搜索工作文件夹里的内容（读工作文件夹和技能文件夹以外的本地位置会先问你，共享文件夹和网络盘直接拒绝），也可能联网搜索、抓取网页';
   const apiAgent = o.cli && o.apiAgent;
   if (o.access === 'read') {
     const rest = '不写文件、不执行命令；读到的内容会发给模型服务商。';

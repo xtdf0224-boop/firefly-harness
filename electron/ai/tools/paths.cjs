@@ -4,7 +4,7 @@
 // it segment by segment so that links are seen, and hands back the canonical path that every later step
 // must use. Nothing here talks to the renderer; files.cjs and tools/index.cjs act on what it reports.
 //
-// The walk is written once as a generator that asks for lstat / realpath, and driven either with the
+// The walk is written once as a generator that asks for lstat / readlink / realpath, and driven with the
 // sync calls (resolve, checkWorkFolder: at the start of a run) or with fs.promises (resolveAsync: the
 // tools, so a slow or dead drive never freezes the main process). Both give the same answer.
 'use strict';
@@ -14,6 +14,7 @@ const path = require('node:path');
 
 const isWin = process.platform === 'win32';
 const MAX_PATH_CHARS = 32000;
+const MAX_LINK_HOPS = 32;
 const CACHE_MS = 30_000;
 
 const WORK_FOLDER_ERROR = '工作文件夹不能是磁盘根目录、用户主目录、系统目录或萤火自己的数据目录，请选一个具体的项目文件夹。';
@@ -174,9 +175,11 @@ const isGitName = (seg) => { const s = upper(seg); return s === '.GIT' || /^GIT~
 
 /* ───────────── the walk ───────────── */
 
-const SYNC_OPS = { lstat: (p) => fs.lstatSync(p), realpath: (p) => fs.realpathSync.native(p) };
+const SYNC_OPS = { lstat: (p) => fs.lstatSync(p), readlink: (p) => fs.readlinkSync(p), realpath: (p) => fs.realpathSync.native(p) };
 // fs.promises.realpath is the native one (case and 8.3 names are expanded), same as the sync call above.
-const ASYNC_OPS = { lstat: (p) => fs.promises.lstat(p), realpath: (p) => fs.promises.realpath(p) };
+const ASYNC_OPS = { lstat: (p) => fs.promises.lstat(p), readlink: (p) => fs.promises.readlink(p), realpath: (p) => fs.promises.realpath(p) };
+
+const danglingLink = (name) => ({ error: `“${visible(name)}”是指向不存在或无法访问的位置的链接（悬空链接），已拒绝。` });
 
 function runSync(gen) {
   let step = gen.next();
@@ -201,15 +204,23 @@ async function runAsync(gen) {
 
 /**
  * Canonical form of an absolute path that has been through checkRaw / path.resolve. From the root, one
- * segment at a time: a symbolic link or directory junction must resolve (a dangling one is an error, not
- * a "new file"); the first segment that does not exist ends the walk and the rest is appended as it is.
- * The deepest existing part then goes through realpath once more, so that case, 8.3 short names (GIT~1
- * is .git) and mapped drives come out the way the file system names them.
- * Yields ['lstat'|'realpath', path] and gets { v } or { e } back.
+ * segment at a time: read each symbolic link or directory junction, classify its text, then recursively
+ * walk its target relative to the resolved parent. All target walks share a 32-link budget (ELOOP on
+ * exhaustion). Dangling links are errors, not "new files". On Windows, link text starting with two
+ * separators (UNC, \\?\, \\.\) or \??\ is a network location: return without touching the target.
+ * Drive-relative link text is rejected as dangling. The first missing ordinary segment ends the walk
+ * and the rest is appended as it is. Only the resolved local prefix goes through realpath, so that case,
+ * 8.3 short names (GIT~1 is .git) and mapped drives come out the way the file system names them.
+ * Link text is folded lexically by path.resolve relative to the resolved parent, as on Windows; POSIX
+ * resolves '..' physically after an intervening link in the text, which can name a different local file,
+ * but file operations use the computed real path, so this difference cannot make the walk follow links.
+ * Every link crossed consumes the budget, including links on the work folder's own path: those consume
+ * hops even though they do not set linked.
+ * Yields ['lstat'|'readlink'|'realpath', path] and gets { v } or { e } back.
  * → { real, exists, linked, network, stat } | { error }. `linked`: a link was crossed below `cwdLiteral`
  * (the work folder itself may be a junction without that counting).
  */
-function* canonicalGen(literal, cwdLiteral) {
+function* canonicalGen(literal, cwdLiteral, budget = { hops: 0 }) {
   const root = path.parse(literal).root;
   const parts = literal.slice(root.length).split(path.sep).filter(Boolean);
   const skip = cwdLiteral && within(cwdLiteral, literal) ? partsOf(cwdLiteral).length : 0;
@@ -224,13 +235,27 @@ function* canonicalGen(literal, cwdLiteral) {
       return { error: st.e.code === 'ENOTDIR' ? `“${parts[i - 1] || root}”不是文件夹，里面不能有“${visible(parts[i])}”。` : ioMessage(st.e, visible(parts[i])) };
     }
     if (st.v.isSymbolicLink()) {
-      const rp = yield ['realpath', next];
-      if (rp.e) return { error: `“${visible(parts[i])}”是指向不存在或无法访问的位置的链接（悬空链接），已拒绝。` };
+      budget.hops += 1;
+      if (budget.hops > MAX_LINK_HOPS) return { error: ioMessage({ code: 'ELOOP' }, visible(parts[i])), loop: true };
+      const lk = yield ['readlink', next];
+      if (lk.e) return danglingLink(parts[i]);
+      // Classify the text before any operation can follow it, including another link in its target.
+      if (isWin && (/^[\\/]{2}/.test(lk.v) || /^[\\/]\?\?[\\/]/.test(lk.v))) {
+        if (i >= skip) linked = true;
+        return { real: path.join(lk.v, ...parts.slice(i + 1)), exists: false, linked, network: true, stat: null };
+      }
+      if (isWin && /^[A-Za-z]:(?![\\/])/.test(lk.v)) return danglingLink(parts[i]);
+      const target = path.resolve(cur, lk.v);
+      if (isWin && /^[\\/]{2}/.test(target)) {
+        if (i >= skip) linked = true;
+        return { real: path.join(target, ...parts.slice(i + 1)), exists: false, linked, network: true, stat: null };
+      }
+      const sub = yield* canonicalGen(target, null, budget);
+      if (sub.error) return sub.loop ? { error: ioMessage({ code: 'ELOOP' }, visible(parts[i])), loop: true } : danglingLink(parts[i]);
       if (i >= skip) linked = true;
-      cur = rp.v;
-      // Past a link into a network share nothing more is touched: asking the share about the rest of the path
-      // would already be a connection the user has not approved.
-      if (isWin && /^[\\/]{2}/.test(cur)) return { real: path.join(cur, ...parts.slice(i + 1)), exists: false, linked, network: true, stat: null };
+      if (sub.network) return { real: path.join(sub.real, ...parts.slice(i + 1)), exists: false, linked, network: true, stat: null };
+      if (!sub.exists) return danglingLink(parts[i]);
+      cur = sub.real;
     } else cur = next;
   }
   const rp = yield ['realpath', cur];
@@ -469,6 +494,23 @@ const sizeText = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB`
 function assess(r, op, ctx) {
   const out = { error: '', blockedPath: '', mustAsk: false, risk: undefined, reason: '' };
   if (!r || r.error) { out.error = (r && r.error) || '路径无效。'; return out; }
+  if (r.network) {
+    // This text enters model history: keep whole code points/escapes, including lone surrogates.
+    // Do not tighten visible() globally: ordinary filenames should retain their ZWJ emoji.
+    const real = String(r.real || r.literal);
+    const hidden = /[\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cn}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u;
+    let shown = '';
+    for (const ch of real) {
+      const part = hidden.test(ch) ? `\\u{${ch.codePointAt(0).toString(16)}}` : visible(ch);
+      if (shown.length + part.length > 160) { shown += '…'; break; }
+      shown += part;
+    }
+    const special = /^(?:[\\/]{2}[?.][\\/]|[\\/]\?\?[\\/])/.test(real);
+    const kind = special ? '这是萤火不支持的特殊路径写法' : '这是网络位置';
+    const how = op === 'write' ? '只能写工作文件夹里的文件。' : '需要的话请让用户先把文件拷进工作文件夹。';
+    out.error = `${kind}（实际位置：${shown}）。${special ? '' : '萤火不读写网络位置；'}${how}`;
+    return out;
+  }
   const notes = [];
   if (op === 'write') {
     if (ctx && ctx.readOnly) { out.error = '这个任务是只读的，不能写文件。'; return out; }
@@ -489,7 +531,6 @@ function assess(r, op, ctx) {
     if (!r.inside && !r.inSkills && !out.blockedPath) out.blockedPath = r.real;
     notes.push(`实际位置：${visible(r.real)}（经过链接或目录联接）`);
   }
-  if (r.network) { out.mustAsk = true; out.risk = 'high'; notes.push('这是网络位置'); }
   if (op === 'read' && r.sensitive) {
     out.mustAsk = true;
     out.risk = 'high';
@@ -567,7 +608,7 @@ function checkGlobPattern(pattern, what = '匹配模式') {
 }
 
 module.exports = {
-  checkWorkFolder, resolve, resolveAsync, relative, assess, snapshot, changedSince, checkGlobPattern, expandBraces,
+  checkRaw, checkWorkFolder, resolve, resolveAsync, relative, assess, snapshot, changedSince, checkGlobPattern, expandBraces,
   isSensitiveName, isGitName, badSegment, within, sameLocation, keyOf, fold, visible, sizeText, ioMessage, segments,
   SKIP_DIRS, WORK_FOLDER_ERROR, isWin,
   // Exposed for scripts/apitools-check.ts.

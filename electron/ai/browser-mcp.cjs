@@ -24,13 +24,18 @@ const TOOLS = [
 
 const send = (msg) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...msg })}\n`);
 
-async function call(name, args) {
+/** Calls still waiting for the workbench, by JSON-RPC id: the agent's notifications/cancelled aborts the request, the connection
+ *  closes, and the workbench skips the action if it has not started yet. */
+const inflight = new Map();
+
+async function call(name, args, signal) {
   if (!URL_ || !TOKEN) return { content: [{ type: 'text', text: '萤火浏览器没有连上（缺少 FF_BROWSER_URL / FF_BROWSER_TOKEN）。' }], isError: true };
   try {
-    const res = await fetch(URL_, { method: 'POST', headers: { 'content-type': 'application/json', 'x-ff-token': TOKEN }, body: JSON.stringify({ tool: name, args: args || {} }) });
+    const res = await fetch(URL_, { method: 'POST', headers: { 'content-type': 'application/json', 'x-ff-token': TOKEN }, body: JSON.stringify({ tool: name, args: args || {} }), signal });
     if (!res.ok) return { content: [{ type: 'text', text: `萤火浏览器拒绝了请求（HTTP ${res.status}）。` }], isError: true };
     return await res.json();
   } catch (e) {
+    if (signal && signal.aborted) return { content: [{ type: 'text', text: '这次浏览器操作已取消。' }], isError: true };
     return { content: [{ type: 'text', text: `连不上萤火工作台：${e.message}（工作台是否已关闭？）` }], isError: true };
   }
 }
@@ -38,7 +43,7 @@ async function call(name, args) {
 async function handle(msg) {
   const { id, method, params } = msg;
   if (method === 'initialize') {
-    send({ id, result: { protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'firefly-browser', version: '2.2.0' },
+    send({ id, result: { protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'firefly-browser', version: '2.2.1' },
       instructions: 'Tools to drive the 萤火浏览器 window. Typical loop: browser_navigate → read the snapshot → browser_click / browser_type by ref → read the new snapshot. Refs change when the page changes.' } });
     return;
   }
@@ -47,7 +52,20 @@ async function handle(msg) {
   if (method === 'tools/call') {
     const name = params && params.name;
     if (!TOOLS.some((t) => t.name === name)) { send({ id, result: { content: [{ type: 'text', text: `未知工具：${name}` }], isError: true } }); return; }
-    send({ id, result: await call(name, params.arguments) });
+    const ac = new AbortController();
+    if (id !== undefined) inflight.set(id, ac);
+    try {
+      const result = await call(name, params.arguments, ac.signal);
+      // A cancelled request gets no answer (MCP: the receiver should not respond to it).
+      if (!ac.signal.aborted) send({ id, result });
+    } finally {
+      if (inflight.get(id) === ac) inflight.delete(id);
+    }
+    return;
+  }
+  if (method === 'notifications/cancelled') {
+    const ac = inflight.get(params && params.requestId);
+    if (ac) ac.abort();
     return;
   }
   if (id !== undefined) send({ id, error: { code: -32601, message: `Method not found: ${method}` } });

@@ -54,24 +54,29 @@ function validate(command) {
   if (BIDI_IN_COMMAND.test(command)) return { ok: false, error: '命令里有文字方向控制符，卡片上看到的和实际执行的可能不一样，已拒绝。' };
   if (BAD_IN_COMMAND.test(command)) return { ok: false, error: '命令里有控制字符或不可见字符，已拒绝。' };
   const rows = command.split(/\r\n|\r|\n/);
+  let last = (rows.findLast((row) => row.trim()) || '').trim();
+  if (last.length > LAST_CHARS) {
+    last = last.slice(0, LAST_CHARS - 1);
+    if (isHighSurrogate(last.charCodeAt(last.length - 1))) last = last.slice(0, -1); // keep a pair together
+    last += '…';
+  }
+  return { ok: true, command, lines: rows.length, chars: command.length, shown: foldBlankLines(command), last };
+}
+
+/** Shared by command and script cards: padding must not push meaningful lines out of sight. */
+function foldBlankLines(text) {
+  const rows = text.split(/\r\n|\r|\n/);
   const shown = [];
   let blank = 0;
-  let last = '';
   for (const row of rows) {
     if (row.trim()) {
       if (blank >= 2) shown.push(`（… 省略 ${blank} 个空行 …）`);
       else if (blank === 1) shown.push('');
       blank = 0;
       shown.push(row);
-      last = row.trim();
     } else blank += 1;
   }
-  if (last.length > LAST_CHARS) {
-    last = last.slice(0, LAST_CHARS - 1);
-    if (isHighSurrogate(last.charCodeAt(last.length - 1))) last = last.slice(0, -1); // keep a pair together
-    last += '…';
-  }
-  return { ok: true, command, lines: rows.length, chars: command.length, shown: shown.join('\n'), last };
+  return shown.join('\n');
 }
 
 /** `timeout` as the model gave it (undefined → 120 s) → { ok: true, value } with a whole number of seconds in 1–600, or an error. */
@@ -224,6 +229,17 @@ class Sink {
     if (this.tail.length > TAIL_CHARS * 2) this.tail = lastChars(this.tail, TAIL_CHARS);
   }
 
+  /** How many characters result() leaves out between the head and the tail. */
+  get omitted() {
+    return Math.max(0, this.total - this.head.length - lastChars(this.tail, TAIL_CHARS).length);
+  }
+
+  /** Whether the characters [start, end) of everything pushed are all in what result() keeps. */
+  keeps(start, end) {
+    if (this.omitted === 0) return true;
+    return end <= this.head.length || start >= this.total - lastChars(this.tail, TAIL_CHARS).length;
+  }
+
   result() {
     const tail = lastChars(this.tail, TAIL_CHARS);
     const omitted = this.total - this.head.length - tail.length;
@@ -255,12 +271,28 @@ const WRAPPER_HEAD = [
   '$OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
   '$global:LASTEXITCODE = 0', // set before the tail reads it: under Set-StrictMode an unset variable is an error
 ];
-const WRAPPER_TAIL = 'if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 }';
+// The exit code: a native program's own, else 1 when the last statement failed, else 0 (said out loud: with no exit, PowerShell
+// would derive it from $? itself). $? is also false after a native program whose stderr was redirected (2>&1, 2>$null) wrote
+// anything, even with exit code 0: Windows PowerShell 5.1 makes each such line an error record (NativeCommandError for the
+// first, NativeCommandErrorMessage for the rest). `git push 2>&1` that worked used to come back as 退出码 1. So $? = false
+// counts only when the newest error record is not one of those (measured on 5.1: a failing cmdlet after such a program still
+// gives 1; one with -ErrorAction Ignore after it gives 0, as it adds no record). $? is taken on the first line, before anything
+// else runs. Short lines: an error report can quote the whole script, and PowerShell wraps lines longer than its 120-column
+// buffer, after which TAIL_ECHO would no longer match and the wrapper would show up in the output.
+const WRAPPER_TAIL = [
+  '$__ffOk = $?',
+  'if ($LASTEXITCODE) { exit $LASTEXITCODE }',
+  'if ($__ffOk) { exit 0 }',
+  '$__ffLast = if ($Error.Count) { $Error[0] } else { $null }',
+  "$__ffId = if ($__ffLast -is [System.Management.Automation.ErrorRecord]) { $__ffLast.FullyQualifiedErrorId } else { '' }",
+  "if ($__ffId -like 'NativeCommandError*') { exit 0 }",
+  'exit 1',
+];
 
 /** The wrapped script PowerShell runs: quiet progress, UTF-8 out, and the real exit code of a native program
  *  (-EncodedCommand alone reports only 0 or 1). One line each: a `#` comment at the end of the command must not swallow the next. */
 function buildScript(command) {
-  return [...WRAPPER_HEAD, command, WRAPPER_TAIL].join('\n');
+  return [...WRAPPER_HEAD, command, ...WRAPPER_TAIL].join('\n');
 }
 
 /* ───────────── PowerShell's error stream ───────────── */
@@ -272,6 +304,10 @@ function buildScript(command) {
 const CLIXML_MARK = '#< CLIXML';
 const OBJS_MARK = '<Objs ';
 const WRAPPER_ECHO = `${WRAPPER_HEAD.join('\r\n')}\r\n`; // an error report can quote the script from its start
+const TAIL_ECHO = `\r\n${WRAPPER_TAIL.join('\r\n')}`; // … and to its end (Write-Error at the top level: "<script> : message")
+const dropEcho = (s) => s.split(WRAPPER_ECHO).join('').split(TAIL_ECHO).join('');
+/** The note the page shows next to 成功 when a command ended with exit code 0 but PowerShell reported errors on the way. */
+const WARN_ERRORS = '有错误输出';
 
 function unescapeClixml(s) {
   return s
@@ -281,24 +317,60 @@ function unescapeClixml(s) {
     .replace(/_x([0-9a-f]{4})_/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
 }
 
-/** One <Objs>…</Objs> document → the text of its error / warning / verbose / debug strings. */
+/** How many real PowerShell errors the error text of one document holds. Every error record ends with a line
+ *  "+ FullyQualifiedErrorId : <id>" (the label is English on every system; measured with a Chinese message). A native
+ *  program's stderr is plain text and never gets here, except when the command redirects it (2>&1): PowerShell 5.1 then turns
+ *  each line into a record, the first with the id NativeCommandError (printed with its position block and id line), the rest
+ *  NativeCommandErrorMessage (printed as the bare line, no id line). They say nothing about the command (its exit code does),
+ *  so they are not counted. PowerShell writes one CLIXML document for the whole run (measured: 12 lines, and lines 2 s apart,
+ *  all in one), so the first record's id line is in the same document as the bare lines. Error text with no id line at all (a
+ *  changed $ErrorView) counts once: better a note too many. Only records that reach the error stream are seen: an error the
+ *  command redirects into its output (2>&1 | Out-String), keeps in a variable or swallows is not. */
+function countErrors(text) {
+  if (!text.trim()) return 0;
+  // [ \t], not \s: a \s* that may cross line breaks rescans every run of blank lines from each of its lines (quadratic; 40 000
+  // blank stderr lines under 2>&1 took 2 s here, in the main process).
+  const ids = [...text.matchAll(/^[ \t]*\+[ \t]*FullyQualifiedErrorId[ \t]*:[ \t]*(\S+)/gm)].map((m) => m[1]);
+  return ids.length ? ids.filter((id) => id !== 'NativeCommandError').length : 1;
+}
+
+/** One <Objs>…</Objs> document → { text: its error / warning / verbose / debug strings as the console would show them,
+ *  errors: how many real PowerShell errors are among them, runs: [start, end) of each stretch of error text in `text` }.
+ *  The wrapper's echo is dropped stretch by stretch: it is a few whole error lines, never part error and part warning. */
 function clixmlText(doc) {
-  let out = '';
+  const parts = []; // { error, text }, neighbours of one kind merged
+  let err = '';
+  const add = (error, text) => {
+    const last = parts[parts.length - 1];
+    if (last && last.error === error) last.text += text; else parts.push({ error, text });
+  };
   const re = /<S S="([^"]*)">([\s\S]*?)<\/S>/g;
   for (let m = re.exec(doc); m; m = re.exec(doc)) {
     const kind = m[1].toLowerCase();
     const text = unescapeClixml(m[2]);
-    if (kind === 'error') out += text.endsWith('\n') ? text : `${text}\n`;
-    else if (kind === 'warning') out += `WARNING: ${text}\n`;
-    else if (kind === 'verbose') out += `VERBOSE: ${text}\n`;
-    else if (kind === 'debug') out += `DEBUG: ${text}\n`;
+    if (kind === 'error') { const line = text.endsWith('\n') ? text : `${text}\n`; add(true, line); err += line; } else if (kind === 'warning') add(false, `WARNING: ${text}\n`);
+    else if (kind === 'verbose') add(false, `VERBOSE: ${text}\n`);
+    else if (kind === 'debug') add(false, `DEBUG: ${text}\n`);
   }
-  return out.split(WRAPPER_ECHO).join('');
+  let out = '';
+  const runs = [];
+  for (const p of parts) {
+    const t = dropEcho(p.text);
+    if (p.error && t) runs.push([out.length, out.length + t.length]);
+    out += t;
+  }
+  return { text: out, errors: countErrors(dropEcho(err)), runs };
 }
 
-/** A stream filter for the stderr text: push(text) → what can be passed on now; end() → whatever is left. */
+/** A stream filter for the stderr text: push(text) → what can be passed on now; end() → whatever is left; errors → how many
+ *  real PowerShell errors went by (see countErrors); takeSpans() → where, in the text the last push() or end() returned, the
+ *  error text of documents with such errors was put ([start, end) pairs; warnings and verbose text are not part of it), so the
+ *  caller can tell whether that text survived a cut. A document is passed on only once its </Objs> arrives, and PowerShell
+ *  closes it when the run ends: its text comes last. */
 function makeClixmlFilter() {
   let held = '';
+  let errors = 0;
+  let spans = [];
   const partialMark = () => {
     for (let k = Math.min(CLIXML_MARK.length - 1, held.length); k > 0; k--) if (held.endsWith(CLIXML_MARK.slice(0, k))) return k;
     return 0;
@@ -337,11 +409,20 @@ function makeClixmlFilter() {
         held = '';
         return out;
       }
-      out += clixmlText(rest.slice(0, end + 7));
+      const part = clixmlText(rest.slice(0, end + 7));
+      if (part.errors) for (const [s, e] of part.runs) spans.push([out.length + s, out.length + e]);
+      out += part.text;
+      errors += part.errors;
       held = rest.slice(end + 7);
     }
   };
-  return { push(text) { held += text; return drain(false); }, end() { return drain(true); } };
+  const take = (fn) => { spans = []; return fn(); };
+  return {
+    push(text) { return take(() => { held += text; return drain(false); }); },
+    end() { return take(() => drain(true)); },
+    takeSpans() { const s = spans; spans = []; return s; },
+    get errors() { return errors; },
+  };
 }
 
 /** Windows PowerShell by full path (a bare name would be looked for in the work folder first), or null. */
@@ -376,7 +457,8 @@ async function commandEnv() {
 /**
  * Start `file` and collect what it prints, stdout and stderr in the order it comes. Ends the process tree and
  * gives up on the pipes on a timeout, a stop or too much output, so a grandchild that holds a pipe cannot keep
- * this waiting. → { exitCode, reason: null | 'timeout' | 'abort' | 'size', text, error? }
+ * this waiting. → { exitCode, reason: null | 'timeout' | 'abort' | 'size', text, error?, psErrors, errorsCut } (psErrors: see
+ * countErrors; errorsCut: part of the text of those errors is in the middle that `text` leaves out)
  */
 function execute(file, args, { cwd, env, timeoutSec, signal }) {
   return new Promise((resolve) => {
@@ -387,6 +469,13 @@ function execute(file, args, { cwd, env, timeoutSec, signal }) {
     const sink = new Sink();
     const decoders = [proc.makeStreamDecoder(), proc.makeStreamDecoder()]; // each stream has its own half-read characters
     const errFilter = makeClixmlFilter();
+    const errSpans = []; // where the text of PowerShell's error records went in the Sink
+    const pushErr = (fn) => {
+      const at = sink.total;
+      const text = fn();
+      for (const [s, e] of errFilter.takeSpans()) errSpans.push([at + s, at + e]);
+      sink.push(text);
+    };
     let bytes = 0;
     let reason = null;
     let exitCode = null;
@@ -404,8 +493,10 @@ function execute(file, args, { cwd, env, timeoutSec, signal }) {
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       for (const s of [child.stdout, child.stderr]) { try { s.destroy(); } catch { /* already closed */ } }
       try { sink.push(decoders[0].end()); } catch { /* an unfinished character */ }
-      try { sink.push(errFilter.push(decoders[1].end()) + errFilter.end()); } catch { /* an unfinished character */ }
-      resolve({ exitCode: reason ? null : exitCode, reason, text: sink.result(), error: spawnError });
+      try { pushErr(() => errFilter.push(decoders[1].end())); pushErr(() => errFilter.end()); } catch { /* an unfinished character */ }
+      // counted on the way in, before the Sink may cut the middle out: a long output cannot hide an error from this
+      const errorsCut = errSpans.some(([s, e]) => !sink.keeps(s, e));
+      resolve({ exitCode: reason ? null : exitCode, reason, text: sink.result(), error: spawnError, psErrors: errFilter.errors, errorsCut });
     };
     // The tree first, while its root still exists (taskkill /t walks down from the pid); then the pipes.
     const kill = (why) => {
@@ -418,7 +509,7 @@ function execute(file, args, { cwd, env, timeoutSec, signal }) {
       if (done) return;
       bytes += chunk.length;
       const text = decoder.write(chunk);
-      sink.push(filter ? filter.push(text) : text);
+      if (filter) pushErr(() => filter.push(text)); else sink.push(text);
       if (bytes > MAX_BYTES) kill('size');
     };
     child.stdout.on('data', onData(decoders[0]));
@@ -440,7 +531,7 @@ function execute(file, args, { cwd, env, timeoutSec, signal }) {
 const fail = (message) => ({ ok: false, output: message, display: clip(message), exitCode: null, timedOut: false });
 
 /**
- * Run a command in `cwd` and wait for it. → { ok, output, display, exitCode, timedOut }: `output` is what the model
+ * Run a command in `cwd` and wait for it. → { ok, output, display, exitCode, timedOut, warn? }: `output` is what the model
  * reads ("退出码 N" and the output), `display` the same for the card (at most 6000 characters). Never rejects.
  * `aborted: true` when `signal` ended it.
  */
@@ -460,11 +551,18 @@ async function run(command, { cwd, timeoutSec, signal } = {}) {
   const raw = await execute(launch.file, launch.args, { cwd, env, timeoutSec: t.value, signal });
   if (raw.error) return fail(`无法启动命令：${raw.error}`);
   const text = raw.text.replace(/\r\n/g, '\n').replace(/\s+$/, '');
+  // Exit code 0 with PowerShell errors on the way: the wrapper's tail reads only the last statement, so a statement that failed
+  // before one that worked still exits 0. Never for a timeout, a stop or a size cut (those are not ok anyway).
+  const psErrors = !raw.reason && raw.exitCode === 0 ? raw.psErrors || 0 : 0;
   let head;
   if (raw.reason === 'timeout') head = `命令超过 ${t.value} 秒，已被结束。`;
   else if (raw.reason === 'abort') head = '命令已被停止。';
   else if (raw.reason === 'size') head = `命令的输出超过 ${MAX_BYTES / 1024 / 1024} MB，已被结束。`;
   else if (raw.exitCode === null) head = '命令被系统结束了（没有退出码）。';
+  // The count is taken before the middle is cut. PowerShell's error text comes last (its document closes when the run ends), so a
+  // long output keeps it in the tail; only error text too long for the tail loses a part (warnings and verbose text are not
+  // counted as error text). The command already ran: the model is told to look with a read-only command, not to run it again.
+  else if (psErrors) head = `退出码 0，但执行中有 ${psErrors} 处 PowerShell 错误输出（出错的那一步可能没有做成，其余语句照常执行了；${raw.errorsCut ? '错误输出太长，有一部分被省略了；需要完整的错误时，另写一条只读命令去查，不要把会改东西的命令原样再跑一遍' : '请对照下面的错误输出核对结果'}）`;
   else head = `退出码 ${raw.exitCode}`;
   const output = raw.reason || raw.exitCode === null
     ? `${head}${text ? `\n以下是结束前的输出：\n${text}` : ''}`
@@ -476,6 +574,7 @@ async function run(command, { cwd, timeoutSec, signal } = {}) {
     exitCode: raw.exitCode,
     timedOut: raw.reason === 'timeout',
     ...(raw.reason === 'abort' ? { aborted: true } : {}),
+    ...(psErrors ? { warn: WARN_ERRORS } : {}),
   };
 }
 
@@ -483,7 +582,8 @@ async function run(command, { cwd, timeoutSec, signal } = {}) {
 const _internals = { spawn, killTreeAsync: proc.killTreeAsync, searchPath: () => proc.searchPathAsync(), powershellExe, buildScript, launchFor, Sink, clip, makeClixmlFilter };
 
 module.exports = {
-  run, isPureGit, cleanEnv, validate, normalizeTimeout, reasonFor, DETACH_NOTE,
+  run, isPureGit, cleanEnv, validate, normalizeTimeout, reasonFor, DETACH_NOTE, WARN_ERRORS,
+  BAD_IN_COMMAND, foldBlankLines,
   limits: { MAX_COMMAND, DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT, HEAD_CHARS, TAIL_CHARS, MAX_BYTES, DISPLAY_CHARS },
   _internals,
 };

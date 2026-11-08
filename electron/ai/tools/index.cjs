@@ -10,7 +10,9 @@
 
 const P = require('./paths.cjs');
 const files = require('./files.cjs');
+const presentation = require('./presentation.cjs');
 const shell = require('./shell.cjs');
+const shellScripts = require('./shell-scripts.cjs');
 const web = require('./web.cjs');
 const browserTools = require('./browser-tools.cjs');
 
@@ -23,7 +25,8 @@ const CONFIRM_ALL_NOTE = '这次运行用的是自定义服务地址，它能看
 
 /* ───────────── the tools ───────────── */
 
-const PATH_HELP = '相对工作文件夹的写法（如 src/app.ts）；绝对路径也行，但工作文件夹和技能文件夹以外的位置每次都要用户确认。';
+const NETWORK_HELP = String.raw`网络位置（\\服务器\共享、映射成盘符的网络盘、指向它们的链接）直接拒绝。`;
+const PATH_HELP = `相对工作文件夹的写法（如 src/app.ts）；绝对路径也行，但工作文件夹和技能文件夹以外的本地位置每次都要用户确认。${NETWORK_HELP}`;
 
 const FILE_DEFS = [
   {
@@ -78,7 +81,7 @@ const FILE_DEFS = [
   },
   {
     name: 'write_file', toolId: 'write_file',
-    description: '把文字写进工作文件夹里的一个文件（UTF-8）：文件不存在就新建（父文件夹自动建），已存在就整个覆盖；append=true 则追加到末尾。一次内容最多 2 MB，写完后文件最大 50 MB。内容大时先写前一部分，再用 append 追加其余。',
+    description: '把文字写进工作文件夹里的一个文件（UTF-8）：文件不存在就新建（父文件夹自动建），已存在就整个覆盖；append=true 则追加到末尾。一次内容最多 2 MB，写完后文件最大 50 MB。内容大时先写前一部分，再用 append 追加其余。PowerShell 脚本（.ps1、.psm1、.psd1）里有中文等非 ASCII 字符时，会自动在文件开头加 UTF-8 BOM（Windows PowerShell 5.1 靠它才能读对），不用自己写；覆盖已有文件时，原有的 BOM 会保留。',
     parameters: {
       type: 'object',
       properties: {
@@ -91,7 +94,7 @@ const FILE_DEFS = [
   },
   {
     name: 'edit_file', toolId: 'write_file',
-    description: '在工作文件夹里的一个文件中精确替换一段文字。old_string 必须和文件里的文字完全一致（缩进、空格、换行都算），并且在文件里只出现一次；出现多次就多带几行上下文，或者把 replace_all 设为 true 替换全部。找不到会报错并说明原因。文件最大 10 MB。',
+    description: '在工作文件夹里的一个文件中精确替换一段文字。old_string 必须和文件里的文字完全一致（缩进、空格、换行都算），并且在文件里只出现一次；出现多次就多带几行上下文，或者把 replace_all 设为 true 替换全部。找不到会报错并说明原因。改 PowerShell 脚本时写进中文等非 ASCII 文字，会自动补 UTF-8 BOM；文件原有的 BOM 会保留。文件最大 10 MB。',
     parameters: {
       type: 'object',
       properties: {
@@ -107,7 +110,7 @@ const FILE_DEFS = [
 
 const SHELL_DEF = {
   name: 'run_shell_command',
-  description: '在 Windows PowerShell 里执行一条命令，工作目录是工作文件夹。返回“退出码 N”和输出（太长时保留开头和结尾）。这是 Windows PowerShell 5.1：连接多条命令用分号，不支持 && 和 ||。每次都是新的进程，cd 和环境变量不会保留；不能交互输入。超时默认 120 秒，最长 600 秒，超时会结束整个进程树。',
+  description: '在 Windows PowerShell 里执行一条命令，工作目录是工作文件夹。返回“退出码 N”和输出（太长时保留开头和结尾）；退出码是 0 但 PowerShell 中途报过错时，第一行会写明「退出码 0，但执行中有 N 处 PowerShell 错误输出」，请先核对再当作成功。这是 Windows PowerShell 5.1：连接多条命令用分号，不支持 && 和 ||。每次都是新的进程，cd 和环境变量不会保留；不能交互输入。超时默认 120 秒，最长 600 秒，超时会结束整个进程树。',
   parameters: {
     type: 'object',
     properties: {
@@ -148,6 +151,7 @@ function definitions(ctx) {
     if (d.toolId === 'write_file' && readOnly) continue;
     out.push(copy(d));
   }
+  if (have.has('write_file') && !readOnly) out.push(copy(presentation.definition));
   if ((have.has('shell') || have.has('git')) && !readOnly) {
     out.push({
       ...copy({ ...SHELL_DEF, toolId: have.has('shell') ? 'shell' : 'git' }),
@@ -185,14 +189,16 @@ function guidance(defs, ctx) {
   const anyFile = names.some((n) => FILE_NAMES.has(n));
   const out = ['## 你的工具', `这一轮你能调用的工具只有：${names.join('、')}。没有列出的名字都不存在，不要去调用。`];
   if (anyFile) {
-    out.push(`- 文件工具的路径用相对工作文件夹的写法（如 src/app.ts）。工作文件夹是 ${(ctx && ctx.cwd) || '（未知）'}。工作文件夹和技能文件夹以外的位置每次都要用户确认，没有必要就不要碰；glob 的模式里不能写“..”或绝对路径。`);
+    out.push(`- 文件工具的路径用相对工作文件夹的写法（如 src/app.ts）。工作文件夹是 ${(ctx && ctx.cwd) || '（未知）'}。读工作文件夹和技能文件夹以外的本地位置每次都要用户确认，没有必要就不要碰。写只能写工作文件夹里的文件。${NETWORK_HELP}glob 的模式里不能写“..”或绝对路径。`);
   }
   if (has('edit_file')) out.push('- 改文件之前先用 read_file 读它。edit_file 的 old_string 必须和文件里的文字一字不差（缩进、空格、换行都算），并且在文件里只出现一次；出现多次就多带几行上下文。');
   if (has('write_file')) out.push('- 内容大的文件分几次写：第一次 write_file 写前一部分，之后用 append=true 追加其余；一次最多 2 MB。write_file 会覆盖已有文件，覆盖前确认是你要的。');
+  if (has('create_presentation')) out.push('- 用户要交付 PPT 或 PowerPoint 文件时，直接用 create_presentation 把实际内容写成 .pptx，无需调用外部智能体。成功后告诉用户文件的完整路径，并如实转述结果里的逐页摘要：字号是估算的，没有在 PowerPoint 里打开检查过，标了「已缩小」的页要点出来；失败时说明具体原因。');
   if (has('run_shell_command')) {
     out.push(ctx && ctx.shellOnlyGit
       ? '- run_shell_command 只能执行单独一条 git 命令，不能带管道、重定向、分号或别的命令。'
       : '- run_shell_command 在 Windows PowerShell 5.1 里执行（连接多条命令用分号，不支持 && 和 ||），工作目录是工作文件夹。每次都是新的进程：cd 和环境变量不会保留；不要用需要交互输入的命令；默认 120 秒超时，最长 600 秒。');
+    if (!ctx || !ctx.shellOnlyGit) out.push('- 不要结束不是你启动的进程（比如用户开着的 PowerPoint、Excel、浏览器），不要下载或安装软件包（pip、npm、winget 等），不要删除不是你这次创建的文件；确实需要时，先在回复里说明原因，让用户决定。用 COM 操作 Office 前先检查它是否已经在运行：已经在运行就不要用它，也不要调用 Quit()，免得关掉用户正在用的窗口。');
     out.push(`- ${shell.DETACH_NOTE}`);
   }
   if (has('web_fetch') || has('web_search')) out.push('- web_fetch 只能读公开网页，读不到本机和内网地址；网页很长时只会给开头 20000 字。web_search 用必应，搜索词会发给必应。');
@@ -218,6 +224,65 @@ const shortName = (name) => String(name == null ? '' : name).replace(/[^\w.:-]/g
 function brief(text, n) {
   const t = P.visible(String(text)).replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+/** Credentials a call may carry, masked before the page shows or stores them (what a refused call shows of itself: a little
+ *  over-masking is fine, ordinary words are left alone). Masked, in this order:
+ *   - the user:password part of a URL, up to its last "@" (a call is refused for one at times: git-only runs refuse
+ *     `https://user:token@host` remotes);
+ *   - whatever follows "Authorization:" or "Authorization=", whatever the scheme;
+ *   - a bare "Bearer <value>" when the value looks like a credential (8+ characters with a digit, or mixed case);
+ *   - `curl -u user:password`;
+ *   - the value of an option, header or assignment whose name holds token, secret, password, pwd, api key or credential
+ *     (`--password=x`, `--token x`, `"X-Api-Key"="x"`, `X-Auth-Token: x`);
+ *   - URL query and fragment parameters whose name, or a part of it between `_` `-` `.`, is token, key, secret, password, pass,
+ *     pwd, pw, sig, signature, auth, session, credential or code (`?access_token=`, `&api_key=`, `#id_token=`; not ?author=).
+ *  The patterns slow down quadratically on long text without a match ("?token…" of 64 KB: 0.2 s): callers give it a bounded
+ *  string (glance: MASK_CHARS). */
+const MASK_CHARS = 2000;
+const MASKS = [
+  [/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s\/?#]*@/gi, '$1***@'],
+  [/(\bAuthorization["']?\s*[:=]\s*["']?)[^"'`\r\n]+/gi, '$1***'],
+  [/(\bBearer\s+)([\w.~+\/=-]{8,})/gi, (all, lead, v) => (/\d/.test(v) || (/[a-z]/.test(v) && /[A-Z]/.test(v)) ? `${lead}***` : all)],
+  [/((?:^|\s)(?:-u|--user)(?:\s+|=)["']?[^\s:"']+:)[^\s"']+/g, '$1***'],
+  [/((?:^|\s)--?[\w-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|credentials?)[\w-]*\s+)("[^"]*"|'[^']*'|[^\s"']+)/gi, '$1***'],
+  [/((?:^|[^\w-])["']?[\w-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|credentials?)[\w-]*["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s"',;&)}]+)/gi, '$1***'],
+  [/([?&;#](?:[^=&\s#]*[_.-])?(?:token|key|apikey|secret|passw(?:or)?d|pass|pwd|pw|sig|signature|auth|session|sessionid|credentials?|code)(?:[_.-][^=&\s#]*)?=)[^&\s#'"`]*/gi, '$1***'],
+];
+function maskSecrets(text) {
+  // A JSON body or a header given in double quotes on a Windows command line has its quotes escaped (-d "{\"password\":\"x\"}"):
+  // the rules look for plain quotes, so the backslashes go first (this text is only shown, never run).
+  let s = String(text).replace(/\\+(["'])/g, '$1');
+  for (const [re, to] of MASKS) s = s.replace(re, to);
+  return s;
+}
+
+/** What a refused call shows of itself: the few arguments that say what it wanted, by the tool's own schema, masked (maskSecrets)
+ *  and clipped — never what it would have written (content, old_string, new_string), typed (text) or run (command: the page would
+ *  print it as a command line; the title of a tool that takes a command carries its start). An array argument shows only its
+ *  length (slides: how many pages). Fields outside the schema are never looked at. */
+const GLANCE_SKIP = new Set(['content', 'old_string', 'new_string', 'text', 'command']);
+function glance(name, raw, ctx) {
+  const display = {};
+  let head = '';
+  // A refused call can be one whose arguments are huge: only the start is ever shown, and only the start is masked.
+  const masked = (s) => maskSecrets(s.length > MASK_CHARS ? s.slice(0, MASK_CHARS) : s);
+  try {
+    const def = defsOf(ctx).find((d) => d.name === name);
+    if (def && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const props = (def.parameters && def.parameters.properties) || {};
+      for (const key of Object.keys(props)) {
+        const v = raw[key];
+        const type = props[key] && props[key].type;
+        if (GLANCE_SKIP.has(key) || type === 'object' || v === undefined || v === null) continue;
+        if (type === 'array') { if (Array.isArray(v)) display[key] = v.length; } else if (typeof v === 'string' && v) display[key] = brief(masked(v), 200);
+        else if ((typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean') display[key] = v;
+      }
+      const command = Object.hasOwn(props, 'command') && typeof raw.command === 'string' ? masked(raw.command) : '';
+      head = display.path || display.url || display.query || display.pattern || command;
+    }
+  } catch { /* the glance is a courtesy: an empty one is fine */ }
+  return { display, title: head ? `${shortName(name)}：${brief(String(head), 80)}` : shortName(name) };
 }
 
 /** The first `maxBytes` bytes of a text (never half a character). */
@@ -289,6 +354,10 @@ async function prepareFile(name, args, ctx, signal) {
     if (args.limit !== undefined) args.limit = clamp(args.limit, 1, files.LIMITS.readLines);
   }
   if (name === 'list_directory' && args.depth !== undefined) args.depth = clamp(args.depth, 1, 3);
+  if (name === 'write_file') {
+    const office = files.officeProblem(args.path);
+    if (office) return fail(office);
+  }
   const p = await files.plan(name, args, ctx, signal);
   if (!p.ok) return fail(p.error);
   const { path: _ignored, ...rest } = args;
@@ -299,20 +368,56 @@ async function prepareFile(name, args, ctx, signal) {
   const notes = [p.reason];
   if (name === 'write_file') {
     display.mode = p.mode;
-    const c = cutBytes(args.content, CARD_BYTES);
-    if (c.cut) { display.content = c.text; display.contentBytes = c.bytes; }
+    const script = shellScripts.isScript(args.path);
+    if (script) {
+      const c = shellScripts.cardText(args.content, (text) => cutBytes(text, CARD_BYTES), { stripBom: p.mode !== 'append' });
+      display.content = c.text;
+      if (c.cut) display.contentBytes = Buffer.byteLength(args.content, 'utf8');
+      if (c.escaped) notes.push(shellScripts.ESCAPED_NOTE);
+    } else {
+      const c = cutBytes(args.content, CARD_BYTES);
+      if (c.cut) { display.content = c.text; display.contentBytes = c.bytes; }
+    }
+    // Only this stage knows the actual preview cap. Count source lines, not the shortened display.
+    const counted = script && p.mode !== 'append' ? args.content.replace(/^\ufeff/, '') : args.content;
+    const lines = counted ? counted.split(/\r\n|\r|\n/).length - (/[\r\n]$/.test(counted) ? 1 : 0) : 0;
+    if (script || lines > 80) {
+      const shown = script ? (display.contentBytes ? `开头 ${CARD_BYTES / 1024} KB` : '') : '前 80 行';
+      notes.push(`共 ${lines} 行${shown ? `，卡片只显示${shown}` : ''}`);
+    }
   }
   if (name === 'edit_file') {
-    const o = cutBytes(args.old_string, CARD_BYTES);
-    const n = cutBytes(args.new_string, CARD_BYTES);
-    if (o.cut) { display.old_string = o.text; display.oldBytes = o.bytes; }
-    if (n.cut) { display.new_string = n.text; display.newBytes = n.bytes; }
+    const script = shellScripts.isScript(args.path);
+    const shown = (text) => script ? shellScripts.cardText(text, (s) => cutBytes(s, CARD_BYTES), { stripBom: false }) : cutBytes(text, CARD_BYTES);
+    const o = shown(args.old_string);
+    const n = shown(args.new_string);
+    display.old_string = o.text;
+    display.new_string = n.text;
+    if (o.cut) display.oldBytes = Buffer.byteLength(args.old_string, 'utf8');
+    if (n.cut) display.newBytes = Buffer.byteLength(args.new_string, 'utf8');
+    if (o.escaped || n.escaped) notes.push(shellScripts.ESCAPED_NOTE);
     if (o.cut || n.cut) notes.push('改动的文字很长，卡片只显示开头');
   }
   return ready(ctx, { input, display, title: p.title, reason: notes.filter(Boolean).join('；'), blockedPath: p.blockedPath, mustAsk: p.mustAsk, risk: p.risk });
 }
 
-function prepareShell(args, ctx) {
+async function preparePresentation(args, ctx, signal) {
+  const error = presentation.check(args.path, args.slides);
+  if (error) return fail(error);
+  const p = await files.plan('write_file', { path: args.path, content: '' }, ctx, signal);
+  if (!p.ok) return fail(p.error);
+  if (p.expect.exists) return fail('同名文件已经存在，请为新的演示文稿选择另一个文件名。');
+  const slides = args.slides.map(({ title, bullets }) => ({ title, bullets: [...bullets] }));
+  return ready(ctx, {
+    input: { path: p.path, slides, expect: p.expect },
+    // The card shows the pages one by one (live.ts preview), title and points apart: its own copy, not the one that runs.
+    display: { path: p.path, mode: 'create', slides: slides.map((s) => ({ title: s.title, bullets: [...s.bullets] })) },
+    title: `创建 ${slides.length} 页 PPT：${P.relative(p.path, ctx)}`,
+    reason: p.reason, risk: p.risk, mustAsk: p.mustAsk, blockedPath: p.blockedPath,
+  });
+}
+
+async function prepareShell(args, ctx, signal) {
   const v = shell.validate(args.command);
   if (!v.ok) return fail(v.error);
   const t = shell.normalizeTimeout(args.timeout);
@@ -322,11 +427,12 @@ function prepareShell(args, ctx) {
   }
   const first = (v.command.split(/\r\n|\r|\n/).find((l) => l.trim()) || '').replace(/\t/g, ' ').trim();
   const more = v.lines > 1 ? ' …' : '';
+  const scripts = await shellScripts.collect(v.command, ctx, (text) => cutBytes(text, CARD_BYTES), signal);
   return ready(ctx, {
-    input: { command: v.command, timeout: t.value },
-    display: { command: v.shown, timeout: t.value },
+    input: { command: v.command, timeout: t.value, scripts: scripts.input },
+    display: { command: v.shown, timeout: t.value, scripts: scripts.display },
     title: `$ ${brief(first, 160)}${more}`,
-    reason: `${shell.reasonFor(v, t.value)}。${shell.DETACH_NOTE}`,
+    reason: `${shell.reasonFor(v, t.value)}。${shell.DETACH_NOTE}${scripts.reason}`,
   });
 }
 
@@ -401,9 +507,15 @@ async function prepareBrowser(name, args, ctx) {
  * | { ok: false, error }. `input` is what `execute` takes; `display` is what the person's page is sent (content cut, mode
  * added, no snapshot); `reason`, `blockedPath`, `mustAsk` and `risk` are written here, never by the model. A call that
  * cannot work (not a tool of this run, bad arguments, a path that is not allowed) comes back as an error, with no
- * question to the user. `signal` (optional) ends a slow check when the run is stopped.
+ * question to the user, and then carries `display` and `title` too: a glance of what it wanted (agent.cjs shows it as 未执行).
+ * `signal` (optional) ends a slow check when the run is stopped.
  */
 async function prepare(name, rawInput, ctx, signal) {
+  const out = await inspect(name, rawInput, ctx, signal);
+  return out.ok ? out : { ...out, ...glance(name, rawInput, ctx) };
+}
+
+async function inspect(name, rawInput, ctx, signal) {
   try {
     const def = defsOf(ctx).find((d) => d.name === name);
     if (!def) {
@@ -413,8 +525,9 @@ async function prepare(name, rawInput, ctx, signal) {
     const b = build(def, rawInput);
     if (!b.ok) return fail(b.error);
     const args = b.input;
+    if (name === 'create_presentation') return await preparePresentation(args, ctx, signal);
     if (FILE_NAMES.has(name)) return await prepareFile(name, args, ctx, signal);
-    if (name === 'run_shell_command') return prepareShell(args, ctx);
+    if (name === 'run_shell_command') return await prepareShell(args, ctx, signal);
     if (name === 'web_fetch' || name === 'web_search') return prepareWeb(name, args, ctx);
     if (BROWSER_NAMES.has(name)) return await prepareBrowser(name, args, ctx);
     return fail(`不认识的工具：${shortName(name)}`);
@@ -444,10 +557,12 @@ const cap = (s, n) => (s.length > n ? `${s.slice(0, n - 30)}\n…（已截断，
 
 async function dispatch(name, input, ctx, signal) {
   const given = input && typeof input === 'object' ? input : {};
-  if (FILE_NAMES.has(name)) return files.execute(name, given, ctx, signal);
+  if (FILE_NAMES.has(name) || name === 'create_presentation') return files.execute(name, given, ctx, signal);
   if (name === 'run_shell_command') {
     // Checked again here: what runs must pass the same rule as what was shown.
     if (ctx.shellOnlyGit && !shell.isPureGit(given.command)) return { ok: false, output: '这个任务只允许执行单独一条 git 命令。', display: '这个任务只允许执行单独一条 git 命令。' };
+    const changed = await shellScripts.changed(given.scripts, ctx);
+    if (changed) return { ok: false, output: changed, display: changed };
     return shell.run(given.command, { cwd: ctx.cwd, timeoutSec: given.timeout, signal });
   }
   if (name === 'web_fetch') return web.fetchPage(given.url, signal);
@@ -456,12 +571,12 @@ async function dispatch(name, input, ctx, signal) {
     const msg = `这一轮的截图已经用完了（最多 ${MAX_SHOTS} 张）。请改用 browser_snapshot 读取页面文字。`;
     return { ok: false, output: msg, display: msg };
   }
-  if (BROWSER_NAMES.has(name)) return browserTools.call(name, given);
+  if (BROWSER_NAMES.has(name)) return browserTools.call(name, given, signal);
   return { ok: false, output: `不认识的工具：${shortName(name)}`, display: `不认识的工具：${shortName(name)}` };
 }
 
 /**
- * Run a call that `prepare` made ready. Never rejects. → { ok, output, display, exitCode?, image? }
+ * Run a call that `prepare` made ready. Never rejects. → { ok, output, display, exitCode?, warn?, image? }
  *   output   for the model: wrapped as data (for the tools that read the outside world), at most ~210 000 characters
  *   display  for the card, at most 6000 characters
  *   image    { mime, data } of a screenshot, only when this run's protocol can carry one and the limit is not used up
@@ -479,6 +594,7 @@ async function execute(name, input, ctx, signal) {
     const shown = typeof r.display === 'string' ? r.display : text;
     const out = { ok: !!r.ok, output, display: cap(shown, DISPLAY_CHARS) };
     if (typeof r.exitCode === 'number') out.exitCode = r.exitCode;
+    if (r.ok && typeof r.warn === 'string' && r.warn) out.warn = r.warn; // a success with a note (shell: exit 0 with errors on the way)
     if (r.image && r.image.data) {
       if (ctx.images) {
         out.image = { mime: r.image.mime, data: r.image.data };
@@ -494,9 +610,12 @@ async function execute(name, input, ctx, signal) {
   }
 }
 
+/** A tool's own words for a call whose arguments the output limit cut (agent.cjs; the generic hint suggests write_file). */
+const truncatedHint = (name) => (name === 'create_presentation' ? presentation.TRUNCATED : undefined);
+
 module.exports = {
-  definitions, guidance, prepare, execute,
+  definitions, guidance, prepare, execute, truncatedHint,
   limits: { DISPLAY_CHARS, CARD_BYTES, MODEL_OUTPUT_CHARS, MAX_SHOTS },
   // Exposed for checks.
-  _internals: { build, wrap, cutBytes, defsOf, SENSITIVE_PAGE },
+  _internals: { build, wrap, cutBytes, defsOf, glance, maskSecrets, SENSITIVE_PAGE },
 };

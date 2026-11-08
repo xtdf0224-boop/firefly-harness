@@ -99,6 +99,19 @@ function decodeText(buf) {
   return { text: decodeLegacy(buf), enc: '系统代码页' };
 }
 
+/* ───────────── a BOM for PowerShell scripts ───────────── */
+
+const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+/** Windows PowerShell 5.1 reads a script that has no BOM in the ANSI code page (936 on Chinese Windows): "·" (C2 B7) comes out as "路". */
+const PS_SCRIPT = /\.(ps1|psm1|psd1)$/i;
+const hasBom = (buf) => buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+const nonAscii = (text) => { for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 0x7f) return true; return false; };
+/** The file starts with "#!": a BOM in front of it would hide the line from Unix (`./x.ps1` under pwsh on Linux or WSL). */
+const shebang = (s) => s.charCodeAt(0) === 0x23 && s.charCodeAt(1) === 0x21;
+/** Text this call writes into `real` that needs a UTF-8 BOM at the start of the file: a PowerShell script, not pure ASCII, and
+ *  not one that starts (`head`: the start of the file) with "#!". */
+const needsBom = (real, text, head = text) => PS_SCRIPT.test(real) && nonAscii(text) && !shebang(head);
+
 /* ───────────── guards ───────────── */
 
 /**
@@ -480,6 +493,50 @@ async function ensureParent(real) {
   if (!P.sameLocation(rp, dir)) throw Object.assign(new Error('moved'), { code: 'ECHANGED' });
 }
 
+/** What the model is told about a deck it made: where it is, what was checked (the file, not the look), one line per slide. */
+function deckResult(rel, real, bytes, rows) {
+  // A page with no points gets the cover's layout (a big title); only the first one is the cover.
+  const line = (p) => `第 ${p.n} 页「${p.title}」· ${p.bullets ? `${p.bullets} 条要点 · 标题 ${p.titleSize} pt · 正文 ${p.bodySize} pt` : `${p.n === 1 ? '封面' : '无要点（大标题版式）'} · 标题 ${p.titleSize} pt`}${p.shrunk ? ' · 已缩小' : ''}`;
+  const small = rows.filter((p) => p.shrunk).map((p) => p.n);
+  return [
+    `已生成 PowerPoint：${rel}（${P.sizeText(bytes)}），完整路径 ${real}。`,
+    `生成时核对了：压缩包完整（CRC 通过）、含 presentation.xml、页数与要求一致（${rows.length} 页）。没有在 PowerPoint 里打开检查过：字号是按文字量估算的，版面是否合适请用户打开看一眼。`,
+    '逐页（标题 · 要点条数 · 字号）：',
+    ...rows.map(line),
+    ...(small.length ? [`其中有 ${small.length} 页的字号比标准小（第 ${small.join('、')} 页）：标题或要点偏长，可以精简这些页的文字或拆成两页。`] : []),
+  ].join('\n');
+}
+
+/** Publish a verified deck only under a new name. A concurrent creator keeps its file. */
+async function createPresentation(args, ctx, signal) {
+  const presentation = require('./presentation.cjs');
+  const bad = presentation.check(args.path, args.slides);
+  if (bad) return fail(bad);
+  const rows = presentation.summarize(args.slides);
+  if (!args.expect || args.expect.exists) return fail('需要先确认一个新的 .pptx 路径。');
+  if (aborted(signal)) return fail(STOPPED);
+  const first = await guard(args.path, ctx, 'write', args.expect);
+  if (first.error) return fail(first.error);
+  const buf = await presentation.render(args.slides);
+  const over = budgetError(ctx, buf.length);
+  if (over) return fail(over);
+  if (aborted(signal)) return fail(STOPPED);
+  await ensureParent(first.r.real);
+  const tmp = path.join(path.dirname(first.r.real), `.ff-ppt-${crypto.randomBytes(12).toString('hex')}.tmp`);
+  const file = await fsp.open(tmp, 'wx');
+  try {
+    try { await file.writeFile(buf); } finally { await file.close(); }
+    const current = await guard(args.path, ctx, 'write', args.expect);
+    if (current.error) return fail(current.error);
+    if (aborted(signal)) return fail(STOPPED);
+    await fsp.copyFile(tmp, current.r.real, fs.constants.COPYFILE_EXCL);
+    budgetOf(ctx).used += buf.length;
+    return done(deckResult(P.relative(args.path, ctx), current.r.real, buf.length, rows));
+  } finally {
+    await fsp.unlink(tmp).catch(() => {});
+  }
+}
+
 /** The first `n` bytes of a file. */
 async function readHead(real, n) {
   const fh = await fsp.open(real, 'r');
@@ -517,6 +574,14 @@ async function appendProblem(r, rel) {
   return '';
 }
 
+/** write_file writes text: an Office file (a zip of XML parts) written that way does not open. create_presentation makes .pptx. */
+function officeProblem(p) {
+  const name = typeof p === 'string' ? p : '';
+  if (/\.(pptx|potx|ppsx|pptm)$/i.test(name)) return 'write_file 只能写文本文件，.pptx 是 PowerPoint 的压缩包格式，写成文本会打不开：请用 create_presentation 生成。';
+  if (/\.(docx|dotx|docm|xlsx|xltx|xlsm)$/i.test(name)) return 'write_file 只能写文本文件，.docx / .xlsx 是 Office 的压缩包格式，写成文本会打不开。可以改写成 .md、.csv 或 .html 这类文本格式。';
+  return '';
+}
+
 function writeProblem(args, ctx) {
   if (typeof args.content !== 'string') return 'content 必须是文字。';
   const bytes = Buffer.byteLength(args.content);
@@ -524,9 +589,57 @@ function writeProblem(args, ctx) {
   return budgetError(ctx, bytes);
 }
 
+/**
+ * How write_file deals with a UTF-8 BOM. → { error } | { how: '' | 'add' | 'keep' | 'rewrite', old? }
+ *   add      the new bytes start the file (new, empty or overwritten) and are PowerShell script text with non-ASCII characters
+ *   keep     overwriting a file that starts with a BOM, of any type: read_file hides the BOM from the model, so it cannot ask for it
+ *            (not when the new text starts with "#!": the model asked for a file that starts with it)
+ *   rewrite  appending non-ASCII text to a PowerShell script that has text but no BOM (and does not start with "#!"): the whole file
+ *            is written again with one (`old` = its bytes), since an append can never put a BOM at the start
+ * '' for anything else: other types never get a BOM from here, and a U+FEFF the model wrote itself is not doubled.
+ */
+async function bomDecision(r, rel, args, append, signal) {
+  const text = args.content;
+  if (!text || text.charCodeAt(0) === 0xfeff) return { how: '' };
+  if (!append || !r.exists || !r.size) {
+    if (needsBom(r.real, text)) return { how: 'add' };
+    if (!append && r.exists && r.size >= 3 && !shebang(text)) {
+      try { if (hasBom(await readHead(r.real, 3))) return { how: 'keep' }; } catch { /* the write itself reports what is wrong */ }
+    }
+    return { how: '' };
+  }
+  // An append does not start the file: whether it begins with "#!" is the old text's to say (below), not the new text's.
+  if (!needsBom(r.real, text, '')) return { how: '' };
+  let old;
+  let stat;
+  try {
+    stat = await fsp.lstat(r.real, { bigint: true }); // before the read: writeFile checks nothing changed since, right before it writes
+    old = await readVerified(r.real, LIMITS.writeFileBytes, signal);
+  } catch (e) { return { error: readError(e, rel) }; }
+  if (hasBom(old) || shebang(old.toString('latin1', 0, 2))) return { how: '' }; // a BOM already, or "#!" that must stay first
+  // The BOM makes PowerShell read the whole file as UTF-8, not only the new text, and appendProblem looked at the first 8 KB:
+  // a script in the system code page further down would turn to mojibake.
+  try { strictUtf8.decode(old); } catch { return { error: `“${rel}”不是 UTF-8 编码的文本（看起来是系统代码页），往里追加 UTF-8 文字会弄坏里面的中文等字符。${REWRITE_HOW}` }; }
+  return { how: 'rewrite', old, stat };
+}
+
+/** Throws EMODIFIED when the file at `real` is no longer the one `before` (an lstat) described. */
+async function unchangedSince(real, before) {
+  const now = await fsp.lstat(real, { bigint: true });
+  if (now.ino !== before.ino || now.size !== before.size || now.mtimeNs !== before.mtimeNs) throw Object.assign(new Error('modified'), { code: 'EMODIFIED' });
+}
+
+const BOM_NOTE = {
+  add: ' PowerShell 脚本里有中文等非 ASCII 字符，已在开头加 3 字节 UTF-8 BOM：Windows PowerShell 5.1 用 -File 运行脚本时靠它才按 UTF-8 读，没有就会乱码；read_file 读出来看不到它，属正常。',
+  keep: ' 原文件开头有 UTF-8 BOM，已保留。',
+  rewrite: ' 这个 PowerShell 脚本原来没有 BOM，追加的文字里有非 ASCII 字符，所以整个文件重写了一遍，并在开头加了 UTF-8 BOM（Windows PowerShell 5.1 需要它，否则中文会乱码）。',
+};
+
 async function writeFile(args, ctx, signal) {
   const rel = P.relative(args.path, ctx);
   if (aborted(signal)) return fail(STOPPED);
+  const office = officeProblem(args.path);
+  if (office) return fail(office);
   const problem = writeProblem(args, ctx);
   if (problem) return fail(problem);
   const g = await guard(args.path, ctx, 'write', args.expect);
@@ -539,23 +652,37 @@ async function writeFile(args, ctx, signal) {
     const bad = await appendProblem(r, rel);
     if (bad) return fail(bad);
   }
-  const buf = Buffer.from(args.content, 'utf8');
-  const finalSize = (append && r.exists ? r.size : 0) + buf.length;
+  const content = Buffer.from(args.content, 'utf8');
+  const asked = (append && r.exists ? r.size : 0) + content.length;
+  if (asked > LIMITS.writeFileBytes) return fail(`写完后文件会有 ${P.sizeText(asked)}，超过 ${P.sizeText(LIMITS.writeFileBytes)} 的上限。`);
+  const bom = await bomDecision(r, rel, args, append, signal);
+  if (bom.error) return fail(bom.error);
+  const rewrite = bom.how === 'rewrite';
+  // `out` is every byte this call puts on disk: with the BOM, and the whole file when it has to be written again.
+  const out = rewrite ? Buffer.concat([BOM, bom.old, content]) : bom.how ? Buffer.concat([BOM, content]) : content;
+  const finalSize = (append && r.exists && !rewrite ? r.size : 0) + out.length;
   if (finalSize > LIMITS.writeFileBytes) return fail(`写完后文件会有 ${P.sizeText(finalSize)}，超过 ${P.sizeText(LIMITS.writeFileBytes)} 的上限。`);
+  const over = budgetError(ctx, out.length); // writeProblem counted the text alone: a BOM, or a rewrite, counts too
+  if (over) return fail(over);
+  if (aborted(signal)) return fail(STOPPED); // the rewrite read the whole file first: a Stop meanwhile must not end in a write
   try {
     if (!r.exists) await ensureParent(r.real);
-    if (append) await fsp.appendFile(r.real, buf);
-    else await commitFile(r.real, buf, { exists: r.exists, inPlace: r.hardLinks });
+    // The rewrite puts back the old text read a moment ago: whatever wrote to the file since would be lost.
+    if (rewrite) await unchangedSince(r.real, bom.stat);
+    // A file that does not exist yet is created exclusively (append or not): one that appears meanwhile is not written into.
+    if (append && r.exists && !rewrite) await fsp.appendFile(r.real, out);
+    else await commitFile(r.real, out, { exists: r.exists, inPlace: r.hardLinks });
   } catch (e) {
     if (e && e.code === 'EEXIST') return fail('文件在写入前被创建了，请重新读取后再试。');
+    if (e && e.code === 'EMODIFIED') return fail(`“${rel}”在读出原文之后被改动了（可能有别的程序在写它），这次没有写入。请重新读取后再试。`);
     return fail(e && e.code === 'ECHANGED' ? '文件夹的位置在写入时变了，已停止。' : P.ioMessage(e, rel));
   }
-  budgetOf(ctx).used += buf.length;
+  budgetOf(ctx).used += out.length;
   const mode = append ? 'append' : r.exists ? 'overwrite' : 'create';
-  const text = append
-    ? `已追加到 ${rel}：${P.sizeText(buf.length)}${r.exists ? `，文件现在共 ${P.sizeText(finalSize)}` : '（文件原来不存在，已新建）'}。`
-    : `已${r.exists ? '覆盖' : '新建'} ${rel}：${P.sizeText(buf.length)}。`;
-  return done(text, undefined, { mode, bytes: buf.length, size: finalSize, created: !r.exists });
+  const text = (append
+    ? `已追加到 ${rel}：${P.sizeText(content.length)}${r.exists ? `，文件现在共 ${P.sizeText(finalSize)}` : '（文件原来不存在，已新建）'}。`
+    : `已${r.exists ? '覆盖' : '新建'} ${rel}：${P.sizeText(out.length)}。`) + (BOM_NOTE[bom.how] || '');
+  return done(text, undefined, { mode, bytes: out.length, size: finalSize, created: !r.exists, ...(bom.how ? { bom: bom.how } : {}) });
 }
 
 /* ───────────── edit_file ───────────── */
@@ -633,7 +760,7 @@ async function editPlan(args, ctx, signal, expect, requireExpect) {
   if (projected > LIMITS.writeFileBytes) return { error: `改完后文件会有 ${P.sizeText(projected)}，超过 ${P.sizeText(LIMITS.writeFileBytes)} 的上限。` };
   const over = budgetError(ctx, projected);
   if (over) return { error: over };
-  const bom = loaded.buf.length >= 3 && loaded.buf[0] === 0xef && loaded.buf[1] === 0xbb && loaded.buf[2] === 0xbf;
+  const bom = hasBom(loaded.buf);
   const firstLine = loaded.text.slice(0, loaded.text.indexOf(found.old)).split('\n').length;
   return { r, a: g.a, text: loaded.text, bom, found, firstLine, replaceAll: !!args.replace_all, rel };
 }
@@ -645,9 +772,15 @@ async function editFile(args, ctx, signal) {
   if (plan.error) return fail(plan.error);
   const { r, text, bom, found } = plan;
   if (args.expect && typeof args.expect.count === 'number' && args.expect.count !== found.count) return fail('文件在等待确认期间变了，请重新读取后再试。');
-  const next = plan.replaceAll ? text.split(found.old).join(found.new) : text.slice(0, text.indexOf(found.old)) + found.new + text.slice(text.indexOf(found.old) + found.old.length);
+  const next = applyEdit(text, found, plan.replaceAll);
   const body = Buffer.from(next, 'utf8');
-  const buf = bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body;
+  // A BOM the file had is kept. A PowerShell script whose edited text has non-ASCII characters gets one: the whole file is
+  // written anyway, so text saved earlier without a BOM (by 2.2.0, say) is mended too. Never two: the edit may itself have put
+  // U+FEFF at the start.
+  const addBom = !bom && needsBom(r.real, next);
+  const withBom = (bom || addBom) && !hasBom(body);
+  const added = addBom && withBom;
+  const buf = withBom ? Buffer.concat([BOM, body]) : body;
   if (buf.length > LIMITS.writeFileBytes) return fail(`改完后文件会有 ${P.sizeText(buf.length)}，超过 ${P.sizeText(LIMITS.writeFileBytes)} 的上限。`);
   const over = budgetError(ctx, buf.length);
   if (over) return fail(over);
@@ -660,7 +793,15 @@ async function editFile(args, ctx, signal) {
   budgetOf(ctx).used += buf.length;
   const n = plan.replaceAll ? found.count : 1;
   const extra = found.converted ? '文件用 CRLF 换行，已按 CRLF 匹配并写回。' : '';
-  return done(`已修改 ${rel}：替换了 ${n} 处（第 ${plan.firstLine} 行起）。${extra}`, undefined, { replacements: n, firstLine: plan.firstLine, bytes: buf.length });
+  const bomNote = added ? '这是 PowerShell 脚本，改完的文字里有中文等非 ASCII 字符而文件原来没有 BOM，已在开头补 3 字节 UTF-8 BOM（Windows PowerShell 5.1 需要它，否则中文会乱码）。' : '';
+  return done(`已修改 ${rel}：替换了 ${n} 处（第 ${plan.firstLine} 行起）。${extra}${bomNote}`, undefined, { replacements: n, firstLine: plan.firstLine, bytes: buf.length, ...(added ? { bom: 'add' } : {}) });
+}
+
+/** `text` with the edit made: every occurrence, or the first. */
+function applyEdit(text, found, all) {
+  if (all) return text.split(found.old).join(found.new);
+  const at = text.indexOf(found.old);
+  return text.slice(0, at) + found.new + text.slice(at + found.old.length);
 }
 
 /* ───────────── what the permission step needs ───────────── */
@@ -705,9 +846,14 @@ async function plan(name, args, ctx, signal) {
       r = ep.r; a = ep.a;
       if (ep.cardOnly) {
         extraReason = ep.replaceAll ? '替换全部匹配处（批准前不核对 old_string，处数批准后才知道）' : '批准前不核对 old_string 是否存在';
+        // The file is not read before the answer, so whether it gets a BOM can only be said as a condition.
+        if (PS_SCRIPT.test(r.real)) extraReason += '；PowerShell 脚本：改完的文字里若有中文等非 ASCII 字符而文件原来没有 BOM（且不以 #! 开头），会在开头补 UTF-8 BOM（Windows PowerShell 5.1 需要）';
       } else {
         count = ep.found.count;
         if (ep.replaceAll) { extraReason = `替换全部 ${count} 处`; expectExtra = { count }; }
+        if (!ep.bom && PS_SCRIPT.test(r.real) && needsBom(r.real, applyEdit(ep.text, ep.found, ep.replaceAll))) {
+          extraReason += `${extraReason ? '；' : ''}改完的文字里有中文等非 ASCII 字符，文件没有 BOM，改完会在开头补 UTF-8 BOM（Windows PowerShell 5.1 需要）`;
+        }
       }
     } else {
       r = await P.resolveAsync(p, ctx);
@@ -735,8 +881,14 @@ async function plan(name, args, ctx, signal) {
         }
         if (append) extraReason = `追加 ${P.sizeText(bytes)}`;
         else if (r.exists) extraReason = `覆盖已有文件（${P.sizeText(r.size)} → ${P.sizeText(bytes)}）`;
-        const lines = args.content === '' ? 0 : args.content.split('\n').length;
-        if (lines > 80) extraReason += `${extraReason ? '；' : ''}共 ${lines} 行，卡片只显示前 80 行`;
+        // When the text starts the file it decides about "#!" itself; an append can only say it as a condition.
+        const startsFile = !(append && r.exists && r.size);
+        if (needsBom(r.real, args.content, startsFile ? args.content : '') && args.content.charCodeAt(0) !== 0xfeff) {
+          const note = !startsFile
+            ? '追加的文字里有非 ASCII 字符：脚本若没有 BOM（且不以 #! 开头），会整个重写并在开头加 UTF-8 BOM（Windows PowerShell 5.1 需要）'
+            : 'PowerShell 脚本里有非 ASCII 字符，写入时在开头加 UTF-8 BOM（Windows PowerShell 5.1 需要，否则中文会乱码）';
+          extraReason += `${extraReason ? '；' : ''}${note}`;
+        }
       }
     }
     const title = {
@@ -759,6 +911,7 @@ const safe = (fn) => async (args, ctx, signal) => {
   try { return await fn(args && typeof args === 'object' ? args : {}, ctx, signal); } catch (e) { return fail(`内部错误：${(e && e.message) || e}`); }
 };
 const tools = {
+  create_presentation: safe(createPresentation),
   read_file: safe(readFile), list_directory: safe(listDirectory), glob: safe(glob), search_file_content: safe(search), write_file: safe(writeFile), edit_file: safe(editFile),
 };
 
@@ -769,7 +922,7 @@ function execute(name, args, ctx, signal) {
 
 module.exports = {
   readFile: tools.read_file, writeFile: tools.write_file, editFile: tools.edit_file, listDirectory: tools.list_directory, glob: tools.glob, search: tools.search_file_content,
-  plan, execute, LIMITS, NAMES,
+  plan, execute, officeProblem, LIMITS, NAMES,
   // Exposed for scripts/apitools-check.ts.
-  _internals: { locate, decodeText, runWorker, commitFile, budgetOf, displayPrefix, legacyLabel },
+  _internals: { locate, decodeText, runWorker, commitFile, budgetOf, displayPrefix, legacyLabel, deckResult, needsBom, unchangedSince },
 };

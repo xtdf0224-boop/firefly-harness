@@ -3,8 +3,11 @@
    prints recorded JSON lines (nothing talks to a model). The same fake sits behind a fake desktop
    bridge, so the real live.ts runs a chat and a work run against it: a session the CLI has lost, the
    system prompt that must not change from turn to turn, the permission check, the history sent to an
-   API model, and which program path a task is given. Plain assertions, no test runner. */
+   API model, and which program path a task is given. The ACP driver (Kimi Code, Qwen Code, MiniMax Code)
+   runs against a fake agent that sends a call's arguments after the call, as those agents do. Plain
+   assertions, no test runner. */
 import { hooks } from './driver-check-env';
+import { acpPermissionChecks } from './acp-permission-check';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -12,9 +15,10 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { systemPrompt, whenText } from '../src/lib/persona';
 import type { StartSpec } from '../src/lib/desktop';
-import type { Message, Run, Task, TaskEngine } from '../src/lib/types';
+import type { Message, Run, Task, TaskEngine, ToolPermission } from '../src/lib/types';
 import { actions } from '../src/state/actions';
 import * as live from '../src/state/live';
+import { modelActions } from '../src/state/models';
 import { emptyState } from '../src/state/seed';
 import { store } from '../src/state/store';
 
@@ -115,6 +119,137 @@ const fakeExe = path.join(dir, isWin ? 'fake.cmd' : 'fake.sh');
 fs.writeFileSync(fakeExe, isWin ? `@"${process.execPath}" "%~dp0fake-cli.cjs" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${path.join(dir, 'fake-cli.cjs')}" "$@"\n`);
 if (!isWin) fs.chmodSync(fakeExe, 0o755);
 
+// Speaks ACP over stdio with the message shapes of Kimi Code 2.1.1 (as a real run sent them, 2026-11-04), Qwen Code and MiniMax
+// Code (read from their sources, 2026-11-04). FAKE_MODE picks the scenario, FAKE_CMD / FAKE_PATH / FAKE_CWD what it runs, writes or
+// runs in; each answer to a permission request is appended to FAKE_LOG. FAKE_DIRECT runs the scenario whatever the prompt.
+fs.writeFileSync(path.join(dir, 'fake-acp.cjs'), String.raw`
+const fs = require('node:fs');
+const env = process.env;
+const CMD = env.FAKE_CMD || 'git status';
+const FENCE = String.fromCharCode(96).repeat(3);
+const out = (o) => process.stdout.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, o)) + '\n');
+const update = (sid, u) => out({ method: 'session/update', params: { sessionId: sid, update: u } });
+const textOf = (t) => [{ type: 'content', content: { type: 'text', text: t } }];
+const OPTIONS = [
+  { optionId: 'approve_once', name: 'Approve once', kind: 'allow_once' },
+  { optionId: 'approve_always', name: 'Approve for this session', kind: 'allow_always' },
+  { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+];
+const waiting = new Map();
+let nextId = 1000;
+function ask(sid, toolCall) {
+  const id = ++nextId;
+  return new Promise((resolve) => { waiting.set(id, resolve); out({ id, method: 'session/request_permission', params: { sessionId: sid, options: OPTIONS, toolCall } }); });
+}
+function settle(sid, id, answer, before) {
+  const choice = answer && answer.outcome && answer.outcome.outcome === 'selected' ? answer.outcome.optionId : 'cancelled';
+  fs.appendFileSync(env.FAKE_LOG, JSON.stringify({ mode: env.FAKE_MODE, choice }) + '\n');
+  if (before) before();
+  update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, status: choice === 'approve_once' ? 'completed' : 'failed', content: textOf(choice === 'approve_once' ? 'On branch main' : 'rejected') });
+}
+// Kimi Code 2.1.1 on the wire: the call is created from the first streamed argument delta (no rawInput, the tool's name as the
+// title); every update after it carries all of the arguments' JSON so far as its only text; the permission request has only the id,
+// the name and a sentence; rawInput (with the final kind and title) comes once the call runs, after the answer.
+const kimiStream = (sid, id, title, kind, args, raw) => {
+  const text = raw === undefined ? JSON.stringify(args) : raw;
+  update(sid, { sessionUpdate: 'tool_call', toolCallId: id, title, kind, status: 'pending', content: textOf(text.slice(0, 3)) });
+  for (let n = 10; n < text.length; n += 10) update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress', content: textOf(text.slice(0, n)) });
+  update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress', content: textOf(text) });
+};
+const kimiRun = (sid, id, kind, args, what) => update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, title: what, kind, status: 'in_progress', rawInput: args, content: textOf(JSON.stringify(args)) });
+const cut = (cmd) => (cmd.length > 50 ? cmd.slice(0, 50) + '…' : cmd);
+const kimiAsk = (sid, id, title, what, extra) => ask(sid, { toolCallId: id, title, content: (extra || []).concat(textOf('Requesting approval to ' + what)) });
+/** A Bash call the Kimi way; said: the command Kimi's sentence names (the real one unless a scenario says otherwise). */
+async function kimiBash(sid, id, args, opts) {
+  const o = opts || {};
+  const what = 'Running: ' + cut(o.said || args.command);
+  kimiStream(sid, id, o.firstTitle || 'Bash', o.firstKind || 'execute', args, o.raw);
+  const answer = await kimiAsk(sid, id, 'Bash', what);
+  settle(sid, id, answer, () => kimiRun(sid, id, 'execute', args, what));
+}
+const scenarios = {
+  async kimi(sid) { await kimiBash(sid, 't1:call_1', { command: CMD, cwd: env.FAKE_CWD || process.cwd() }); },
+  // The first delta had no tool name yet: Kimi creates the call as "tool", kind other.
+  async unnamed(sid) { await kimiBash(sid, 't1:call_3', { command: CMD }, { firstTitle: 'tool', firstKind: 'other' }); },
+  // The stream breaks off before the JSON is whole: nothing to judge the command by.
+  async blind(sid) { await kimiBash(sid, 't1:call_4', { command: CMD }, { raw: '{"command": "' + CMD }); },
+  // The streamed arguments and Kimi's sentence disagree: the stream is not believed.
+  async mismatch(sid) { await kimiBash(sid, 't1:call_6', { command: CMD }, { said: 'rm -rf .' }); },
+  // A Kimi write: the path is in the streamed arguments and in its sentence.
+  async write(sid) {
+    const id = 't1:call_5';
+    const args = { path: env.FAKE_PATH, content: 'x' };
+    kimiStream(sid, id, 'Write', 'edit', args);
+    const answer = await kimiAsk(sid, id, 'Write', 'Writing ' + env.FAKE_PATH);
+    settle(sid, id, answer, () => kimiRun(sid, id, 'edit', args, 'Writing ' + env.FAKE_PATH));
+  },
+  // A Kimi edit whose streamed text is not whole: its request still shows the file as a diff under the full path.
+  async edit(sid) {
+    const id = 't1:call_7';
+    kimiStream(sid, id, 'Edit', 'edit', null, '{"path": "a.md", "old_str');
+    const diff = [{ type: 'diff', path: env.FAKE_PATH, oldText: 'a', newText: 'b' }];
+    settle(sid, id, await kimiAsk(sid, id, 'Edit', 'Editing a.md', diff));
+  },
+  // An agent that sends rawInput in an update before it asks, then a progress line (Kimi sets the title to one) and an empty
+  // rawInput between the arguments and the question.
+  async noise(sid) {
+    const id = 't1:call_2';
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: id, title: 'Bash', kind: 'execute', status: 'pending' });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, title: 'Bash', kind: 'execute', status: 'in_progress', rawInput: { command: CMD } });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, title: 'Running…' });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress', rawInput: {} });
+    settle(sid, id, await ask(sid, { toolCallId: id, title: 'Bash' }));
+  },
+  // Qwen Code: a preparing tool_call with rawInput {} while the model writes the call, a permission request with its own rawInput,
+  // kind and title, then the start as a tool_call_update.
+  async qwen(sid) {
+    const id = 'run_shell_command-1';
+    const meta = { toolName: 'run_shell_command' };
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: id, status: 'pending', title: 'Shell', kind: 'execute', rawInput: {}, content: [], locations: [], _meta: meta });
+    const answer = await ask(sid, { toolCallId: id, status: 'pending', title: CMD, kind: 'execute', rawInput: { command: CMD }, content: [], locations: [], _meta: meta });
+    settle(sid, id, answer, () => update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress', title: 'Shell: ' + CMD, kind: 'execute', rawInput: { command: CMD }, content: [], locations: [], _meta: meta }));
+  },
+  // MiniMax Code: tool_call without rawInput while the arguments stream, rawInput in an update with no kind or title, and a
+  // permission request under its own id (not the call's) with name, kind and rawInput.
+  async minimax(sid) {
+    const id = 'toolu_7';
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: id, title: 'bash', name: 'bash', kind: 'execute', status: 'pending' });
+    update(sid, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'pending', rawInput: { command: CMD } });
+    settle(sid, id, await ask(sid, { toolCallId: 'permission-1', title: 'bash', name: 'bash', kind: 'execute', status: 'pending', rawInput: { command: CMD } }));
+  },
+};
+async function prompt(m) {
+  const sid = m.params.sessionId;
+  const text = (m.params.prompt || []).map((p) => p.text || '').join('\n');
+  const say = (t) => update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } });
+  if (env.FAKE_DIRECT || text.includes('现在执行第')) { await scenarios[env.FAKE_MODE](sid); say('完成。\n小结：做好了'); }
+  else if (text.includes(FENCE + 'json')) say('好的。\n' + FENCE + 'json\n{"steps":[{"title":"第一步","detail":"做点什么","agent":"orchestrator"}]}\n' + FENCE);
+  else say('汇报：都做完了。');
+  out({ id: m.id, result: { stopReason: 'end_turn' } });
+}
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('end', () => process.exit(0));
+process.stdin.on('data', (d) => {
+  buf += d;
+  for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+    const line = buf.slice(0, i);
+    buf = buf.slice(i + 1);
+    let m;
+    try { m = JSON.parse(line); } catch { continue; }
+    if (m.method === undefined) { const w = waiting.get(m.id); if (w) { waiting.delete(m.id); w(m.result); } continue; }
+    if (m.method === 'initialize') out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    else if (m.method === 'session/new') out({ id: m.id, result: { sessionId: 'acp-1' } });
+    else if (m.method === 'session/load') out({ id: m.id, result: {} });
+    else if (m.method === 'session/prompt') prompt(m);
+    else if (m.id !== undefined) out({ id: m.id, error: { code: -32601, message: 'not here' } });
+  }
+});
+`);
+const fakeAcpExe = path.join(dir, isWin ? 'fake-acp.cmd' : 'fake-acp.sh');
+fs.writeFileSync(fakeAcpExe, isWin ? `@"${process.execPath}" "%~dp0fake-acp.cjs" %*\r\n` : `#!/bin/sh\nexec "${process.execPath}" "${path.join(dir, 'fake-acp.cjs')}" "$@"\n`);
+if (!isWin) fs.chmodSync(fakeAcpExe, 0o755);
+
 const calls = (): Array<{ n: number; args: string[]; resumed: string; prompt: string; system: string }> => {
   try { return fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
 };
@@ -201,6 +336,85 @@ console.log('Claude Code: failed results and lost sessions');
   expect('with no session to resume, "No conversation found" is not a lost session', r2.end?.code !== 'SESSION_LOST', String(r2.end?.code));
 }
 
+/* ───────────────────────── ACP: arguments that come after the call ───────────────────────── */
+
+type AcpCtl = { done: Promise<void>; answer: (requestId: string, decision: string) => void };
+const { runAcp } = req('./electron/ai/acp.cjs') as { runAcp: (spec: Record<string, unknown>, emit: (ev: Ev) => void) => AcpCtl };
+/** What the fake ACP agent was answered, in order. */
+const acpChoices = () => (calls() as unknown as Array<{ choice: string }>).map((l) => l.choice);
+const inputOf = (e?: Ev) => (e?.input ?? {}) as Record<string, unknown>;
+
+/** Run the ACP driver against the fake agent, allowing every request, to its last event. */
+async function driveAcp(scenario: string, env: Record<string, string> = {}) {
+  resetCalls();
+  const events: Ev[] = [];
+  const ctl: AcpCtl = runAcp({ exe: fakeAcpExe, args: ['acp'], cwd: work, prompt: '开始', label: 'Kimi Code', access: 'work', env: { FAKE_MODE: scenario, FAKE_LOG: logFile, FAKE_DIRECT: '1', ...env } }, (ev) => {
+    events.push(ev);
+    if (ev.type === 'permission') setTimeout(() => ctl.answer(String(ev.requestId), 'allow'), 0);
+  });
+  await Promise.race([ctl.done, new Promise((_, no) => setTimeout(() => no(new Error(`ACP driver hung (${scenario})`)), 20000))]);
+  return { events, end: events.find((e) => e.type === 'done' || e.type === 'error'), tools: events.filter((e) => e.type === 'tool'), asks: events.filter((e) => e.type === 'permission') };
+}
+
+console.log('ACP: a call whose arguments come after it');
+{
+  const r = await driveAcp('kimi');
+  eq('Kimi Code: the call is shown at once without arguments, and again when its rawInput comes (after the answer)', r.tools.map((t) => [t.callId, t.name, t.input]), [['t1:call_1', 'shell', {}], ['t1:call_1', 'shell', { command: 'git status', cwd: work }]]);
+  eq('…its permission request (no rawInput) gets the command from the streamed arguments', [r.asks.length, r.asks[0]?.name, inputOf(r.asks[0]).command, inputOf(r.asks[0]).cwd], [1, 'shell', 'git status', work]);
+  eq('…titled with what Kimi says it asks, and with the folder the command runs in as a place', [r.asks[0]?.title, r.asks[0]?.paths], ['Running: git status', [work]]);
+  expect('…and, the command known, it is not marked mustAsk', r.asks[0]?.mustAsk === undefined && r.asks[0]?.reason === undefined);
+  eq('…Kimi was answered with its allow-once option', acpChoices(), ['approve_once']);
+  eq('…the call ends well and the turn is done', [r.events.find((e) => e.type === 'tool-end')?.ok, r.end?.type], [true, 'done']);
+}
+{
+  const long = 'git log --oneline --decorate --graph --all --date-order -n 20';
+  const r = await driveAcp('kimi', { FAKE_CMD: long });
+  eq('a command over 50 characters (Kimi\'s sentence cuts it, with …) still comes whole from the stream', [inputOf(r.asks[0]).command, r.asks[0]?.title, r.asks[0]?.mustAsk], [long, `Running: ${long.slice(0, 50)}…`, undefined]);
+}
+{
+  const r = await driveAcp('mismatch');
+  expect('streamed arguments that Kimi\'s sentence does not name are not believed: no command, mustAsk', !inputOf(r.asks[0]).command && r.asks[0]?.mustAsk === true);
+  eq('…the card is titled with what Kimi says it will run', r.asks[0]?.title, 'Running: rm -rf .');
+}
+{
+  const r = await driveAcp('blind');
+  expect('a stream that never became whole JSON gives no command: mustAsk', r.asks[0]?.mustAsk === true && !inputOf(r.asks[0]).command);
+  expect('…with the reason: no command text, so it cannot be told from a Git 操作', /^Kimi Code 没有发来这条命令的原文，看不出它是不是 Git 操作/.test(String(r.asks[0]?.reason)), String(r.asks[0]?.reason));
+  eq('…the arguments that come after the answer still reach the page', inputOf(r.tools.at(-1)).command, 'git status');
+}
+{
+  const r = await driveAcp('unnamed');
+  eq('a call created before its tool name was known is shown again once it is', r.tools.map((t) => t.name), ['tool', 'shell']);
+  eq('…asked about as a command named by its title, with the streamed command', [r.asks[0]?.name, inputOf(r.asks[0]).command, r.asks[0]?.mustAsk], ['Bash', 'git status', undefined]);
+}
+{
+  const r = await driveAcp('noise');
+  eq('an agent\'s rawInput before the question: a progress title and an empty rawInput after it do not wipe it', [inputOf(r.asks[0]).command, r.asks[0]?.name, r.asks[0]?.title], ['git status', 'shell', 'Bash']);
+  eq('…and are not shown as the call again', r.tools.length, 2);
+}
+{
+  const file = path.join(dir, 'elsewhere', 'a.txt');
+  const r = await driveAcp('write', { FAKE_PATH: file });
+  eq('a Kimi write is asked about with the streamed path, as input and as a place', [r.asks[0]?.name, inputOf(r.asks[0]).path, r.asks[0]?.paths], ['write_file', file, [file]]);
+  expect('…not mustAsk: its arguments are known', r.asks[0]?.mustAsk === undefined);
+}
+{
+  const file = path.join(dir, 'elsewhere', 'a.md');
+  const r = await driveAcp('edit', { FAKE_PATH: file });
+  eq('a Kimi edit with no whole arguments still names its file: the diff\'s full path and the one in its sentence', r.asks[0]?.paths, [file, 'a.md']);
+  expect('…and it is mustAsk (no arguments)', r.asks[0]?.mustAsk === true && /没有发来这次调用的参数/.test(String(r.asks[0]?.reason)));
+}
+{
+  const r = await driveAcp('qwen');
+  eq('Qwen Code: the preparing call (rawInput {}) is shown, then again with the arguments', r.tools.map((t) => [t.name, t.input]), [['shell', {}], ['shell', { command: 'git status' }]]);
+  eq('…its permission request uses its own rawInput', [r.asks[0]?.name, inputOf(r.asks[0]).command, r.asks[0]?.mustAsk], ['shell', 'git status', undefined]);
+}
+{
+  const r = await driveAcp('minimax');
+  eq('MiniMax Code: rawInput in an update without kind or title fills the call in', r.tools.map((t) => [t.callId, t.name, t.input]), [['toolu_7', 'shell', {}], ['toolu_7', 'shell', { command: 'git status' }]]);
+  eq('…its permission request (under its own id) carries the command', [r.asks[0]?.callId, r.asks[0]?.name, inputOf(r.asks[0]).command, r.asks[0]?.mustAsk], ['permission-1', 'shell', 'git status', undefined]);
+}
+
 /* ───────────────────────── the system prompt stays put ───────────────────────── */
 
 // The fake bridge runs the real driver behind a fake CLI, and records what live.ts asked for.
@@ -208,14 +422,24 @@ const started: StartSpec[] = [];
 let mode = 'ok';
 let loseOn = '';
 let streamSeq = 0;
+// An ACP stream (Kimi Code…) runs the real ACP driver against the fake agent; the page's answers go back to that driver.
+let acpCmd = 'git status';
+let acpPath = '';
+let acpCwd = '';
+const acpStreams = new Map<string, AcpCtl>();
+hooks.onAnswer = (id, requestId, decision) => acpStreams.get(id)?.answer(requestId, decision);
 hooks.start = async (spec: StartSpec) => {
   const id = `st${++streamSeq}`;
   started.push(spec);
-  const driver = spec.driver === 'codex' ? runCodex : runClaude;
+  const acp = spec.driver === 'acp';
   const env: Record<string, string> = { ...spec.env, FAKE_MODE: mode, FAKE_LOG: logFile, FAKE_BLOCKED: path.join(work, '.claude', 'settings.local.json') };
   if (loseOn) env.FAKE_LOSE = loseOn;
+  if (acp) Object.assign(env, { FAKE_CMD: acpCmd, FAKE_PATH: acpPath, FAKE_CWD: acpCwd });
   setTimeout(() => {
-    driver({ ...spec, exe: fakeExe, cwd: work, env, access: spec.access ?? 'work' } as unknown as Record<string, unknown>, (ev) => hooks.handlers.forEach((h) => h({ id, ...ev })));
+    const emit = (ev: Ev) => hooks.handlers.forEach((h) => h({ id, ...ev }));
+    const base = { ...spec, cwd: work, env, access: spec.access ?? 'work' } as unknown as Record<string, unknown>;
+    if (acp) acpStreams.set(id, runAcp({ ...base, exe: fakeAcpExe, args: ['acp'], label: 'Kimi Code' }, emit));
+    else (spec.driver === 'codex' ? runCodex : runClaude)({ ...base, exe: fakeExe }, emit);
   }, 5);
   return id;
 };
@@ -386,6 +610,148 @@ console.log("A command policy of 自动 and Claude Code's own safety check");
   store.update((d) => { d.tools.find((t) => t.id === 'shell')!.permission = was; });
 }
 
+console.log('Kimi Code through the page: its commands under 执行命令 and Git 操作');
+{
+  const kimiEngine: TaskEngine = { kind: 'live', provider: 'kimi', auth: 'cli', driver: 'kimi', model: '', label: 'Kimi · Kimi Code', cwd: work };
+  const original = store.get().tools.map((t) => [t.id, t.permission] as const);
+  const restore = () => store.update((d) => { for (const [tid, p] of original) { const t = d.tools.find((x) => x.id === tid); if (t) t.permission = p; } });
+  /** One work run on Kimi Code with these policies; the first approval (if any) is decided as `decide`. */
+  const runKimi = async (scenario: string, policies: Record<string, ToolPermission>, opts: { cmd?: string; path?: string; cwd?: string; decide?: 'approve' | 'reject' } = {}) => {
+    mode = scenario;
+    acpCmd = opts.cmd ?? 'git status';
+    acpPath = opts.path ?? '';
+    acpCwd = opts.cwd ?? '';
+    restore();
+    store.update((d) => { for (const t of d.tools) if (policies[t.id]) t.permission = policies[t.id]; });
+    resetCalls();
+    const id = actions.createTask({ title: 'Kimi', goal: '跑一条命令', kind: 'work', engine: kimiEngine, agentIds: ['orchestrator'], start: false });
+    const r = live.startLiveRun(id);
+    const runId = r.ok ? r.value : '';
+    const ended = () => !['running', 'awaiting', 'queued', 'paused'].includes(store.get().runs[runId]?.status ?? 'running');
+    await until('an approval or the end of the run', () => (store.get().runs[runId]?.approvals.length ?? 0) > 0 || ended());
+    const approval = store.get().runs[runId]?.approvals[0];
+    if (approval) actions.decideApproval(approval.id, opts.decide ?? 'approve');
+    await until('the run to end', ended);
+    const run = store.get().runs[runId];
+    return { run, approval, call: run?.toolCalls[0], choices: acpChoices(), cmdLines: run?.terminal.filter((l) => l.stream === 'cmd').map((l) => l.text) };
+  };
+
+  const a = await runKimi('kimi', { shell: 'auto', git: 'confirm' });
+  eq('执行命令 自动 + Git 操作 先问: Kimi\'s `git status` waits as a Git 操作 approval', [a.approval?.tool, a.approval?.status], ['git', 'pending']);
+  eq('…the card shows the command, and is titled with what Kimi says', [a.approval?.preview, a.approval?.title], ['$ git status', 'Git 操作：Running: git status']);
+  eq('…Kimi heard yes only after the person approved', a.choices, ['approve_once']);
+  eq('…the tool call is filed under Git 操作, with the command', [a.call?.id === a.approval?.toolCallId, a.call?.tool, a.call?.input.command, a.call?.status], [true, 'git', 'git status', 'ok']);
+  eq('…the terminal shows the command once, not the tool name', a.cmdLines, ['$ git status']);
+  eq('…and the run completes', a.run?.status, 'completed');
+
+  const b = await runKimi('kimi', { shell: 'confirm', git: 'auto' });
+  eq('执行命令 先问 + Git 操作 自动: the same command runs without a question', [b.approval, b.choices, b.call?.tool], [undefined, ['approve_once'], 'git']);
+
+  const c = await runKimi('kimi', { shell: 'confirm', git: 'auto' }, { cmd: 'git log (Start-Process calc)', decide: 'reject' });
+  eq('a git command with a PowerShell sub-expression is a 执行命令 approval, not Git 操作', [c.approval?.tool, c.approval?.preview], ['shell', '$ git log (Start-Process calc)']);
+  eq('…rejected, Kimi heard no', c.choices, ['reject']);
+
+  const e = await runKimi('blind', { shell: 'auto', git: 'auto' });
+  eq('a request whose command could not be read waits for the person, even with both policies on 自动', [e.approval?.tool, e.approval?.status], ['shell', 'pending']);
+  expect('…the card says why', /没有发来这条命令的原文/.test(e.approval?.reason ?? ''), e.approval?.reason);
+  eq('…shows what Kimi says it will run, and that there is no command text', [e.approval?.title, e.approval?.preview], ['执行命令：Running: git status', '$ （没有收到命令原文）']);
+  eq('…the command that came after the answer still reaches the record and the terminal', [e.call?.tool, e.call?.input.command, e.cmdLines], ['git', 'git status', ['$ git status']]);
+
+  const m = await runKimi('mismatch', { shell: 'auto', git: 'auto' }, { decide: 'reject' });
+  eq('streamed arguments Kimi\'s words disagree with: no 自动, the card carries Kimi\'s words', [m.approval?.status, m.approval?.title], ['pending', '执行命令：Running: rm -rf .']);
+
+  const away = await runKimi('kimi', { shell: 'auto', git: 'auto' }, { cwd: path.join(dir, 'other-repo'), decide: 'reject' });
+  eq('Git 操作 自动 does not cover a git command Kimi runs in another folder (its cwd)', [away.approval?.tool, away.approval?.status], ['git', 'pending']);
+  expect('…the card names that folder', (away.approval?.reason ?? '').includes(`工作文件夹以外的位置：${path.join(dir, 'other-repo')}`), away.approval?.reason);
+  eq('…rejected, Kimi heard no', away.choices, ['reject']);
+
+  const inside = await runKimi('write', { write_file: 'auto' }, { path: path.join(work, 'notes.txt') });
+  eq('写入文件 自动: a Kimi write inside the folder goes ahead without a question', [inside.approval, inside.choices], [undefined, ['approve_once']]);
+  const outside = await runKimi('write', { write_file: 'auto' }, { path: path.join(dir, 'elsewhere.txt'), decide: 'reject' });
+  eq('…one outside the folder waits: the streamed path is checked', [outside.approval?.tool, outside.approval?.status], ['write_file', 'pending']);
+  expect('…the card names the place', (outside.approval?.reason ?? '').includes(`工作文件夹以外的位置：${path.join(dir, 'elsewhere.txt')}`), outside.approval?.reason);
+  expect('…and shows what would be written', (outside.approval?.preview ?? '').includes(`+++ ${path.join(dir, 'elsewhere.txt')}`), outside.approval?.preview);
+  restore();
+}
+
+console.log('Stopping a chat while its stream id is pending');
+{
+  const originalStart = hooks.start;
+  const pending: Array<{ id: string; resolve: (id: string) => void }> = [];
+  hooks.start = async () => new Promise<string>((resolve) => { pending.push({ id: `cancel-start-${pending.length}`, resolve }); });
+  const emit = (id: string, event: Record<string, unknown>) => hooks.handlers.forEach((h) => h({ id, type: String(event.type), ...event }));
+  const engine: TaskEngine = { kind: 'live', provider: 'deepseek', auth: 'api', model: 'deepseek-flash', label: 'test' };
+  const id = actions.createTask({ title: '取消启动', goal: 'first', kind: 'chat', engine, agentIds: ['orchestrator'], start: true });
+  live.stopReply(id);
+  expect('stop clears the busy state and typing bubble immediately', !live.isReplying(id) && !task(id).messages.some((m) => m.streaming));
+  actions.sendMessage(id, 'new request');
+  eq('a new message can start while the cancelled IPC reply is pending', pending.length, 2);
+  emit(pending[0].id, { type: 'session', sessionId: 'old-session' });
+  emit(pending[0].id, { type: 'text', text: 'OLD RESPONSE' });
+  pending[0].resolve(pending[0].id);
+  await new Promise((r) => setTimeout(r, 10));
+  expect('the cancelled late stream id is stopped', hooks.stops.some((x) => x.id === pending[0].id && x.how === 'kill'));
+  expect('old events cannot replace the new reply or restore its session', live.isReplying(id) && !task(id).session && !task(id).messages.some((m) => m.text.includes('OLD RESPONSE')));
+  emit(pending[0].id, { type: 'error', message: 'OLD ERROR', code: 'SESSION_LOST' });
+  pending[1].resolve(pending[1].id);
+  await new Promise((r) => setTimeout(r, 10));
+  emit(pending[1].id, { type: 'text', text: 'new response' });
+  emit(pending[1].id, { type: 'done', text: '', stopReason: 'stop' });
+  await until('the new reply', () => !live.isReplying(id));
+  expect('the new reply completes and old errors stay ignored', task(id).messages.some((m) => m.text === 'new response') && !task(id).messages.some((m) => m.kind === 'error') && pending.length === 2);
+
+  const deleted = actions.createTask({ title: '删除启动', goal: 'delete me', kind: 'chat', engine, agentIds: ['orchestrator'], start: true });
+  actions.deleteTask(deleted);
+  pending[2].resolve(pending[2].id);
+  await new Promise((r) => setTimeout(r, 10));
+  emit(pending[2].id, { type: 'text', text: 'deleted response' });
+  emit(pending[2].id, { type: 'done', text: '', stopReason: 'stop' });
+  expect('deleting a starting chat stops its late stream and keeps it forgotten', !task(deleted) && !live.isReplying(deleted) && hooks.stops.some((x) => x.id === pending[2].id));
+
+  const partial = actions.createTask({ title: '停止部分回复', goal: 'partial', kind: 'chat', engine, agentIds: ['orchestrator'], start: true });
+  pending[3].resolve(pending[3].id);
+  await new Promise((r) => setTimeout(r, 10));
+  emit(pending[3].id, { type: 'text', text: 'kept partial' });
+  live.stopReply(partial);
+  emit(pending[3].id, { type: 'text', text: ' discarded tail' });
+  emit(pending[3].id, { type: 'done', text: '', stopReason: 'interrupted' });
+  await new Promise((r) => setTimeout(r, 10));
+  expect('stop preserves the received partial text and rejects late text', !live.isReplying(partial) && task(partial).messages.at(-1)?.text === 'kept partial' && !task(partial).messages.some((m) => m.streaming));
+  hooks.start = originalStart;
+}
+
+console.log('Connection tests belong to the configuration that started them');
+{
+  const originalTest = hooks.test;
+  let finish: (result: unknown) => void = () => {};
+  hooks.test = async () => new Promise((resolve) => { finish = resolve; });
+  const original = { ...store.get().models.providers.deepseek };
+  for (const change of ['endpoint', 'model', 'empty-model', 'cli-model', 'key', 'clear-key'] as const) {
+    store.update((d) => { d.models.providers.deepseek = { ...original, keyHint: '••••1234' }; d.toasts = []; });
+    const waiting = modelActions.test('deepseek', 'api');
+    if (change === 'endpoint') modelActions.set('deepseek', { baseUrl: 'https://new.invalid/v1' });
+    if (change === 'model') modelActions.set('deepseek', { model: 'new-model' });
+    if (change === 'empty-model') modelActions.set('deepseek', { model: '' });
+    if (change === 'cli-model') modelActions.set('deepseek', { cliModel: 'new-cli-model' });
+    if (change === 'key') await modelActions.saveKey('deepseek', 'TEST-ONLY');
+    if (change === 'clear-key') await modelActions.clearKey('deepseek');
+    finish({ ok: true, text: 'STALE', ms: 1 });
+    await waiting;
+    expect(`${change}: stale success cannot mark the edited configuration connected`, !store.get().models.providers.deepseek.test && !store.get().toasts.some((t) => t.title.includes('连接正常')));
+  }
+  store.update((d) => { d.models.providers.deepseek = original; });
+  const first = modelActions.test('deepseek', 'api');
+  const finishFirst = finish;
+  const second = modelActions.test('deepseek', 'api');
+  finish({ ok: true, text: 'LATEST', ms: 1 });
+  await second;
+  finishFirst({ ok: false, error: 'OLD FAILURE', ms: 2 });
+  await first;
+  expect('an older failure cannot replace a newer success', store.get().models.providers.deepseek.test?.message.includes('LATEST') === true);
+  hooks.test = originalTest;
+}
+
+failures += await acpPermissionChecks();
 try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* a child may still hold the folder */ }
 console.log(failures ? `\n${failures} check(s) failed` : '\nAll driver checks passed');
 process.exit(failures ? 1 : 0);

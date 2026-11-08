@@ -11,7 +11,9 @@ export type ParticleDensity = 'off' | 'low' | 'normal';
 
 export type RunStatus = 'queued' | 'running' | 'paused' | 'awaiting' | 'completed' | 'failed' | 'cancelled';
 export type StepStatus = 'pending' | 'running' | 'awaiting' | 'done' | 'failed' | 'skipped' | 'cancelled';
-export type ToolCallStatus = 'running' | 'awaiting' | 'ok' | 'error' | 'denied' | 'cancelled';
+/** 'refused': the desktop side refused the call before any question (bad arguments, a path that is not allowed, a repeat…): it never
+ *  ran and is not an error. 'denied' is a decision (the person's, or the policy's). */
+export type ToolCallStatus = 'running' | 'awaiting' | 'ok' | 'error' | 'denied' | 'refused' | 'cancelled';
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 export type AgentActivity = 'idle' | 'thinking' | 'tool' | 'waiting' | 'paused';
 export type ToolPermission = 'auto' | 'confirm' | 'off';
@@ -113,6 +115,7 @@ export interface SkillInfo {
   folder: string;
   name: string;
   description: string;
+  descriptionFrom?: 'body';
   modes: TaskKind[];
   dir: string;
   skillFile: string;
@@ -120,7 +123,7 @@ export interface SkillInfo {
   body: string;
   version?: string;
   author?: string;
-  /** Why it cannot be used yet (no SKILL.md, no description…). */
+  /** Why it cannot be used yet (no SKILL.md, invalid description…). */
   error?: string;
 }
 
@@ -227,6 +230,9 @@ export interface ToolCall {
   approvalId?: string;
   /** The CLI's own tool name (PowerShell, Edit, apply_patch…) when `tool` is a mapped category. */
   toolName?: string;
+  /** A call that succeeded but said something on the way (API shell: exit code 0 with PowerShell errors): the note shown next to
+   *  成功. Only on `ok` calls; not an error, never counted as one. */
+  warn?: string;
 }
 
 export interface Approval {
@@ -352,8 +358,10 @@ export interface Run {
   engineLabel?: string;
   /** Agents that ran on their own model in this run (snapshot taken when the run started). */
   agentEngines?: Partial<Record<AgentId, TaskEngine>>;
-  /** An API model's tool call was refused by its service address (no /responses, no `tools`): the run's API turns think and write only from then on. */
+  /** @deprecated Legacy capability cache without a target, discarded when loading saved runs. */
   noTools?: boolean;
+  /** Provider, protocol, endpoint and model combinations that rejected tools in this run. */
+  noToolsFor?: string[];
   /** Which done steps each CLI session has been told about ('task' = the task's own session, or an
    *  agent id): results produced elsewhere are handed to a session once, before its next turn. */
   shown?: Record<string, string[]>;

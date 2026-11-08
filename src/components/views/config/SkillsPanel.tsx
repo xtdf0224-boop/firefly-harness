@@ -64,6 +64,7 @@ export function SkillsPanel() {
                       {s.version && <span className="skills-item__ver">v{s.version}</span>}
                     </p>
                     <p className="skills-item__desc">{s.description || '（没有说明）'}</p>
+                    {s.descriptionFrom === 'body' && <p className="skills-panel__muted">没有 description，用正文第一行代替</p>}
                     {s.error && <p className="skills-item__err"><AlertTriangle size={12} aria-hidden />{s.error}</p>}
                   </div>
                   <div className="skills-item__tools">

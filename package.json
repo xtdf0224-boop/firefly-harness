@@ -1,6 +1,6 @@
 {
   "name": "firefly-harness",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "private": true,
   "description": "萤火 · Agent 工作台 — 以《崩坏：星穹铁道》流萤 / 萨姆为灵感的 AI Agent Harness 桌面工作台（非官方同人项目）",
   "type": "module",
@@ -17,8 +17,9 @@
     "check:apitools": "rolldown scripts/apitools-check.ts --platform node --format esm --file node_modules/.cache/apitools-check.mjs && node node_modules/.cache/apitools-check.mjs",
     "check:pet": "rolldown scripts/pet-check.ts --platform node --format esm --file node_modules/.cache/pet-check.mjs && node node_modules/.cache/pet-check.mjs && rolldown scripts/pet-brain-check.ts --platform node --format esm --file node_modules/.cache/pet-brain-check.mjs && node node_modules/.cache/pet-brain-check.mjs",
     "legal": "rolldown scripts/gen-legal.ts --platform node --format esm --file node_modules/.cache/gen-legal.mjs && node node_modules/.cache/gen-legal.mjs",
+    "check:package": "node scripts/check-package.cjs",
     "app": "vite build && electron .",
-    "dist:win": "npm run legal && npm run verify && electron-builder --win nsis portable"
+    "dist:win": "npm run legal && npm run verify && electron-builder --win nsis portable && npm run check:package"
   },
   "devDependencies": {
     "@types/node": "^26.6.4",
@@ -108,5 +109,9 @@
   },
   "allowScripts": {
     "electron@44.5.1": true
+  },
+  "dependencies": {
+    "jszip": "3.10.1",
+    "pptxgenjs": "4.0.1"
   }
 }

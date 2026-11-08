@@ -13,7 +13,9 @@ export type StreamEvent =
   | { id: string; type: 'thinking'; text: string }
   | { id: string; type: 'text-break' }
   | { id: string; type: 'tool'; callId: string; name: string; input: Record<string, unknown>; title: string }
-  | { id: string; type: 'tool-end'; callId: string; ok: boolean; output: string; exitCode?: number }
+  /** `warn` (API shell, only with ok): exit code 0 with PowerShell errors on the way. `refused` (with ok: false): the desktop side
+   *  refused the call before any question; it never ran. */
+  | { id: string; type: 'tool-end'; callId: string; ok: boolean; output: string; exitCode?: number; warn?: string; refused?: true }
   | { id: string; type: 'plan'; entries: Array<{ text: string; status: 'pending' | 'in_progress' | 'completed' }> }
   /** `mustAsk`: the desktop side wants the user to decide even when the policy says 自动执行 (API tools: protected
    *  or sensitive files, a path through a link, a custom service address). `risk` overrides the tool's own risk. */

@@ -1,11 +1,11 @@
 /* One expandable tool call. Used by the console list and by the workspace steps view.
    A disclosure row (status · tool · title · agent · duration) over a details region with the
    input, output, error and call metadata. */
-import { ArrowRight, ChevronRight, Hand, PauseCircle, RotateCcw, XOctagon } from 'lucide-react';
+import { ArrowRight, ChevronRight, Hand, PauseCircle, RotateCcw, TriangleAlert, XOctagon } from 'lucide-react';
 import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { duration, json, timeOfDay } from '../../lib/format';
 import { useNow } from '../../lib/hooks';
-import { TOOL_STATUS, type StatusMeta } from '../../lib/status';
+import { toolAccent, toolMeta, type StatusMeta } from '../../lib/status';
 import type { ToolCall } from '../../lib/types';
 import { actions } from '../../state/actions';
 import { shallow, useApp } from '../../state/store';
@@ -74,12 +74,10 @@ function ToolCallItemView({ call, defaultOpen = false, showStep = false, paused 
   const now = useNow(1000, ticking);
   const elapsed = ticking ? Math.max(0, now - call.startedAt) : undefined;
 
-  const meta = running && paused ? PAUSED_META : TOOL_STATUS[call.status];
-  const accent: Accent = call.status === 'error' ? 'danger'
-    : call.status === 'awaiting' ? 'warning'
-      : running ? (paused ? 'paused' : 'running') : undefined;
+  const meta = running && paused ? PAUSED_META : toolMeta(call);
+  const accent: Accent = toolAccent(call, paused);
 
-  const timeText = call.status === 'denied' ? '未执行'
+  const timeText = call.status === 'denied' || call.status === 'refused' ? '未执行'
     : running ? (elapsed != null ? duration(elapsed) : '—')
       : call.durationMs != null ? duration(call.durationMs) : '—';
 
@@ -136,6 +134,16 @@ function Details({ call, timeText, stepLabel }: { call: ToolCall; timeText: stri
         </div>
       )}
 
+      {call.status === 'ok' && call.warn && (
+        <div className="callout callout--warning" role="group" aria-label={call.warn}>
+          <TriangleAlert className="callout__icon" size={16} aria-hidden />
+          <div className="callout__body">
+            <p className="callout__title">命令返回成功，但执行中有错误输出</p>
+            <p className="callout__text">退出码是 0，但执行中有 PowerShell 的错误记录：出错的那一步可能没有做成，其余语句照常执行了。请对照输出核对结果，PowerShell 的错误输出附在最后。</p>
+          </div>
+        </div>
+      )}
+
       {call.status === 'awaiting' && (
         <div className="callout callout--warning" role="group" aria-label="待确认">
           <Hand className="callout__icon" size={16} aria-hidden />
@@ -187,6 +195,13 @@ function Output({ call }: { call: ToolCall }) {
       return (
         <Placeholder>
           <span className="tool-call__ph-text">已拒绝，未执行</span>
+          {call.output && <span className="tool-call__ph-sub">{call.output}</span>}
+        </Placeholder>
+      );
+    case 'refused':
+      return (
+        <Placeholder>
+          <span className="tool-call__ph-text">没有执行：被萤火拦下，原因已告诉模型</span>
           {call.output && <span className="tool-call__ph-sub">{call.output}</span>}
         </Placeholder>
       );

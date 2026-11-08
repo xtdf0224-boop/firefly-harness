@@ -114,6 +114,7 @@ async function openaiChunks() {
   eq('invalid arguments are echoed as {}', t4.find((m) => m.role === 'assistant').tool_calls[0].function.arguments, '{}');
   expect('the model is told the JSON was bad, and no question was asked', /合法/.test(t4[t4.length - 1].content) && of(e4.events, 'permission').length === 0, t4[t4.length - 1]);
   expect('the card fails without a question', of(e4.events, 'tool-end')[0].ok === false);
+  expect('…as a call that never ran (refused, not an error), its title says why', of(e4.events, 'tool-end')[0].refused === true && of(e4.events, 'tool')[0].title.includes('参数不是合法 JSON'), [of(e4.events, 'tool-end')[0], of(e4.events, 'tool')[0]]);
   e4.cleanup();
 
   // a call whose arguments were cut off by the length limit
@@ -122,10 +123,20 @@ async function openaiChunks() {
   });
   const end5 = of(e5.events, 'tool-end')[0];
   expect('truncated arguments: the result says so and nothing is asked', !end5.ok && end5.output.includes('截断') && of(e5.events, 'permission').length === 0, end5);
+  expect('…a call that never ran, titled so', end5.refused === true && of(e5.events, 'tool')[0].title.includes('参数被截断'), [end5, of(e5.events, 'tool')[0]]);
   eq('…and are echoed as {}', msgsOf(e5.reqs[1])[2].tool_calls[0].function.arguments, '{}');
   expect('…the model is told to write in pieces with append', msgsOf(e5.reqs[1]).at(-1).content.includes('append'));
   eq('…a cut reply with no call ends with stopReason length', terminal(e5.events)[0].stopReason, 'length');
   e5.cleanup();
+
+  // a create_presentation call cut off: its own hint, not write_file's append (a .pptx written as text would not open)
+  const e5p = await drive({
+    replies: [oaiReply({ calls: [{ id: 'p1', name: 'create_presentation', args: '{"path":"deck.pptx","slides":[{"title":"第一' }], finish: 'length' }), oaiReply({ text: 'partial', finish: 'length' })],
+  });
+  const hint5p = msgsOf(e5p.reqs[1]).at(-1).content;
+  expect('a cut create_presentation call gets its own hint: less text or several files, and not write_file', hint5p.includes('create_presentation 的参数被输出长度上限截断') && hint5p.includes('不要用 write_file') && !hint5p.includes('append'), hint5p);
+  expect('…and nothing is asked', of(e5p.events, 'permission').length === 0);
+  e5p.cleanup();
 }
 
 async function openaiApprovals() {
@@ -245,6 +256,7 @@ async function openaiLimits() {
   const rep = await drive({ setup: (w) => write(path.join(w, 'a.txt'), 'A'), replies: [oaiReply({ calls: [{ id: 'a', ...same }, { id: 'b', ...same }, { id: 'c', ...same }] }), oaiReply({ text: 'done' })] });
   eq('a third identical read is not asked about', of(rep.events, 'permission').length, 2);
   eq('…it fails on the card with the repeat sentence', [of(rep.events, 'tool-end').map((e) => e.ok), of(rep.events, 'tool-end')[2].output.includes('完全一样')], [[true, true, false], true]);
+  eq('…as a call that never ran, still showing what it read', [of(rep.events, 'tool-end').map((e) => e.refused === true), typeof of(rep.events, 'tool')[2].input.path], [[false, false, true], 'string']);
   rep.cleanup();
 
   // 50 requests
@@ -975,6 +987,42 @@ export async function wiringChecks() {
   const mine = (s: Sender, id: string) => s.events.filter((e) => e.id === id);
   const ended = (s: Sender, id: string) => mine(s, id).some((e) => e.type === 'done' || e.type === 'error');
 
+  // A complete key must never reach the page, even when transport chunks and reasoning interleave.
+  const key = 'sk-secret-key-123';
+  const { redactedEmitter } = req('./electron/ai/redact.cjs');
+  for (let cut = 1; cut < key.length; cut++) {
+    const events: Any[] = [];
+    const emit = redactedEmitter((event: Any) => events.push(event), key);
+    emit({ type: 'text', text: `before ${key.slice(0, cut)}` });
+    emit({ type: 'thinking', text: `think ${key.slice(0, cut)}` });
+    emit({ type: 'permission', requestId: 'pending', input: { value: key } });
+    expect(`redaction at split ${cut}: approvals still reach the page immediately`, events.at(-1)?.type === 'permission');
+    emit({ type: 'text', text: `${key.slice(cut)} after` });
+    emit({ type: 'thinking', text: `${key.slice(cut)} end` });
+    emit({ type: 'done', text: `before ${key} after`, final: `before ${key} after` });
+    eq(`redaction at split ${cut}: text and thinking are both masked`, [
+      of(events, 'text').map(e => e.text).join(''), of(events, 'thinking').map(e => e.text).join(''),
+    ], ['before •••• after', 'think •••• end']);
+    expect(`redaction at split ${cut}: complete event fields are masked too`, !JSON.stringify(events).includes(key));
+  }
+  for (const ending of ['done', 'error', 'text-break']) {
+    const events: Any[] = [];
+    const emit = redactedEmitter((event: Any) => events.push(event), key);
+    emit({ type: 'text', text: 'ordinary words ending sk-' });
+    emit({ type: 'thinking', text: 'reasoning ending sk-' });
+    emit({ type: ending, text: '', message: key });
+    eq(`${ending}: an unmatched suffix is preserved before the boundary`, of(events, 'text').map(e => e.text).join(''), 'ordinary words ending sk-');
+    eq(`${ending}: the thinking suffix stays in its original message`, of(events, 'thinking').map(e => e.text).join(''), 'reasoning ending sk-');
+    eq(`${ending}: the boundary remains last`, events.at(-1)?.type, ending);
+  }
+  {
+    const events: Any[] = [];
+    const emit = redactedEmitter((event: Any) => events.push(event), key);
+    for (const text of `a ${key}${key} sk-not-a-key`) emit({ type: 'text', text });
+    emit({ type: 'done' });
+    eq('character-sized chunks and adjacent keys preserve surrounding text', of(events, 'text').map(e => e.text).join(''), 'a •••••••• sk-not-a-key');
+  }
+
   // not a work turn, or no tools: a plain model call
   let s = new Sender();
   let id = start(s, { ...base, access: 'chat', tools: ['read_file'], cwd: work });
@@ -1060,6 +1108,37 @@ export async function wiringChecks() {
   const tested = await ipc.get('ai:test')!({ sender: new Sender() }, { ...base, tools: ['read_file'], cwd: work, access: 'work', confirmAll: true });
   expect('ai:test works', tested.ok, tested);
   expect('…and sends no tools', !svc.reqs[0].body.tools);
+  expect('the connection test response also masks the key', !JSON.stringify(tested).includes(key) && tested.text.includes('••••'), tested);
+
+  // Both API paths go through the same redactor, including terminal HTTP failures.
+  const echoed = fakeService(() => ({ status: 401, json: { error: { message: `Incorrect API key: ${key}` } } }));
+  for (const driver of ['api-openai', 'api-anthropic']) {
+    for (const access of ['chat', 'work']) {
+      const sender = new Sender();
+      const stream = start(sender, { ...base, driver, provider: driver === 'api-anthropic' ? 'claude' : 'deepseek', baseUrl: echoed.base, access, tools: ['read_file'], cwd: work });
+      expect(`${driver}/${access}: a rejected key ends the call`, await waitFor(() => ended(sender, stream)));
+      const events = mine(sender, stream);
+      expect(`${driver}/${access}: the error is redacted before IPC`, !JSON.stringify(events).includes(key) && events.at(-1)?.message?.includes('••••'), events);
+    }
+  }
+  echoed.close();
+  const splitKey = fakeService(() => ({ frames: [
+    chunk({ content: `before ${key.slice(0, 9)}` }),
+    chunk({ reasoning_content: key.slice(0, 5) }),
+    chunk({ content: `${key.slice(9)} after` }),
+    chunk({ reasoning_content: key.slice(5) }),
+    chunk({}, 'stop'), '[DONE]',
+  ] }));
+  for (const access of ['chat', 'work']) {
+    const sender = new Sender();
+    const stream = start(sender, { ...base, baseUrl: splitKey.base, access, tools: ['read_file'], cwd: work });
+    expect(`${access}: split-key reply finishes`, await waitFor(() => ended(sender, stream)));
+    const events = mine(sender, stream);
+    eq(`${access}: renderer receives only masked text`, of(events, 'text').map(e => e.text).join(''), 'before •••• after');
+    eq(`${access}: renderer receives only masked thinking`, of(events, 'thinking').map(e => e.text).join(''), '••••');
+    expect(`${access}: full final events are masked as well`, !JSON.stringify(events).includes(key));
+  }
+  splitKey.close();
 
   // the flags reach the tool list and the questions
   svc.reqs.length = 0;
@@ -1080,11 +1159,60 @@ export async function wiringChecks() {
   rm(userData);
 }
 
+/** Calls the loop refuses before any question say so (refused: true) and what they wanted; one that was asked and then failed is
+ *  not refused. A command that exited 0 with PowerShell errors on the way is a success with a note (warn). */
+async function openaiRefusedAndWarned() {
+  section('Loop: calls that never ran are refused, with what they wanted');
+  const outside = path.join(os.tmpdir(), `firefly-no-such-file-${process.pid}.txt`);
+  const k = await drive({
+    setup: (w) => write(path.join(w, 'a.txt'), 'A'),
+    replies: [oaiReply({ calls: [
+      { id: 'k1', name: 'write_file', args: { path: 'deck.pptx', content: 'S'.repeat(5000) } },
+      { id: 'k2', name: 'create_presentation', args: { path: 'a.txt', slides: [{ title: 't', bullets: [] }, { title: 'u', bullets: [] }] } },
+      { id: 'k3', name: 'read_file', args: { path: 'nope.txt' } },
+      { id: 'k4', name: 'Bash', args: { command: 'calc' } },
+      { id: 'k5', name: 'read_file', args: { path: outside } },
+    ] }), oaiReply({ text: 'ok' })],
+  });
+  const ends = of(k.events, 'tool-end');
+  const shown = of(k.events, 'tool');
+  eq('the four refused before a question: ok false, refused', ends.slice(0, 4).map((e) => [e.ok, e.refused]), [[false, true], [false, true], [false, true], [false, true]]);
+  eq('only the read outside the folder was asked about', of(k.events, 'permission').map((p) => p.callId), [shown[4].callId]);
+  eq('the Office write: its path, not the 5000 characters', shown[0].input, { path: 'deck.pptx' });
+  expect('…the event stays small', JSON.stringify(shown[0]).length < 1000, JSON.stringify(shown[0]).length);
+  eq('the deck: its path and how many pages', [shown[1].input, /create_presentation/.test(shown[1].title) && /a\.txt/.test(shown[1].title)], [{ path: 'a.txt', slides: 2 }, true]);
+  eq('the missing file: its path', shown[2].input, { path: 'nope.txt' });
+  eq('a tool this run does not have: nothing of what the model sent', [shown[3].input, shown[3].title], [{}, 'Bash']);
+  expect('the read that was asked, allowed and then failed is a failure, not a refusal', ends[4].ok === false && !('refused' in ends[4]), ends[4]);
+  const toolMsgs = msgsOf(k.reqs[1]).filter((m) => m.role === 'tool');
+  expect('the model still gets each reason (the Office write: use create_presentation)', toolMsgs.length === 5 && toolMsgs[0].content.includes('create_presentation'), toolMsgs.map((m) => m.content));
+  k.cleanup();
+
+  if (process.platform !== 'win32') { console.log('  (skipped: the warning of a command that exited 0 with errors needs Windows PowerShell)'); return; }
+  section('Loop: a command that exited 0 with an error on the way');
+  const w = await drive({
+    replies: [
+      oaiReply({ calls: [{ id: 'sh1', name: 'run_shell_command', args: { command: 'Get-Item .\\no-such-xyz; Write-Output ("AF"+"TER")', timeout: 30 } }] }),
+      oaiReply({ calls: [{ id: 'sh2', name: 'run_shell_command', args: { command: 'Write-Output fine', timeout: 30 } }] }),
+      oaiReply({ text: 'done' }),
+    ],
+  });
+  const wends = of(w.events, 'tool-end');
+  expect('the first command: ok, with the note, exit code 0', wends[0].ok && wends[0].warn === '有错误输出' && wends[0].exitCode === 0, wends[0]);
+  expect('…the card text starts with the exit-code line that says so', wends[0].output.startsWith('退出码 0，但执行中有 1 处'), wends[0].output);
+  expect('the second, clean command: ok and no note at all', wends[1].ok && !('warn' in wends[1]), wends[1]);
+  const wm = msgsOf(w.reqs[1]);
+  expect('the model got the same first line', String(wm[wm.length - 1].content).includes('退出码 0，但执行中有 1 处'), wm[wm.length - 1]);
+  eq('the run ends normally', terminal(w.events)[0].type, 'done');
+  w.cleanup();
+}
+
 export async function loopChecks() {
   await openaiBasics();
   await openaiChunks();
   await openaiApprovals();
   await openaiLimits();
+  await openaiRefusedAndWarned();
   await openaiFollowUps();
   await openaiStopping();
   await openaiRetries();

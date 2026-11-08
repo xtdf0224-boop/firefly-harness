@@ -2,8 +2,8 @@
 import { Check, SquareTerminal } from 'lucide-react';
 import { memo, useMemo, type ReactNode } from 'react';
 import { timeOfDay } from '../../lib/format';
-import type { TerminalLine } from '../../lib/types';
-import { canAct } from '../../state/live';
+import type { AppState, TaskEngine, TerminalLine } from '../../lib/types';
+import { actsIn, canAct } from '../../state/live';
 import { useApp } from '../../state/store';
 import { CopyButton, EmptyState } from '../ui';
 import { useFollowScroll, useRemembered } from './consoleHooks';
@@ -16,22 +16,27 @@ const NOTE = {
   both: '命令行 Agent 和 API 模型执行的命令与输出',
   tools: 'API 模型用萤火的工具执行的命令与输出',
   api: '这个任务没有工作文件夹，API 模型只思考和写作，不会执行命令；这里只显示系统消息',
-  noTools: '这个服务地址不支持工具调用，这次 API 模型只思考和写作，不会执行命令；这里只显示系统消息',
+  noTools: '本次 API 步骤已改为文字回复。请查看任务里的系统消息，了解服务地址或模型拒绝工具调用的原因。',
 };
+
+/** Which note fits a run. A model whose service address refused tool calls (run.noToolsFor, per model and address) runs no
+    commands through the workbench for the rest of the run; another API model in the same run may still do. */
+export function terminalWay(s: AppState, runId?: string): keyof typeof NOTE | undefined {
+  const run = runId ? s.runs[runId] : undefined;
+  if (!run) return undefined;
+  const engines = [s.tasks[run.taskId]?.engine, ...Object.values(run.agentEngines ?? {})].filter((e): e is TaskEngine => !!e);
+  const cli = engines.some((e) => e.auth === 'cli');
+  const api = engines.filter((e) => e.auth === 'api');
+  const tools = api.some((e) => actsIn(e, 'work', run));
+  // Every API model could have acted here, and none still does: each one's address refused tool calls.
+  const refused = !tools && api.some((e) => canAct(e, 'work'));
+  return cli && tools ? 'both' : cli ? 'cli' : tools ? 'tools' : api.length ? (refused ? 'noTools' : 'api') : undefined;
+}
 
 export function TerminalTab({ runId }: { runId?: string }) {
   const lines = useApp((s) => (runId ? s.runs[runId]?.terminal : undefined)) ?? EMPTY_LINES;
   const running = useApp((s) => (runId ? s.runs[runId]?.status === 'running' : false));
-  const way = useApp((s): keyof typeof NOTE | undefined => {
-    const run = runId ? s.runs[runId] : undefined;
-    if (!run) return undefined;
-    const engines = [s.tasks[run.taskId]?.engine, ...Object.values(run.agentEngines ?? {})];
-    const cli = engines.some((e) => e?.auth === 'cli');
-    // A run that fell back to think-and-write (the address has no tool calls) runs no commands through the workbench.
-    const tools = !run.noTools && engines.some((e) => e?.auth === 'api' && canAct(e, 'work'));
-    const api = engines.some((e) => e?.auth === 'api');
-    return cli && tools ? 'both' : cli ? 'cli' : tools ? 'tools' : api ? (run.noTools ? 'noTools' : 'api') : undefined;
-  });
+  const way = useApp((s) => terminalWay(s, runId));
 
   const [showTime, setShowTime] = useRemembered('term.time', false);
   const scroll = useFollowScroll<HTMLDivElement>(lines[lines.length - 1]?.id);

@@ -4,7 +4,9 @@
 //
 // Events are the ones the command-line agents already send, so the page needs nothing new to show them: text / thinking /
 // usage / notice from api.cjs, and for each call text-break, tool, permission, tool-end. Ids on the events are ours (c1, c2…
-// and r1, r2…), never the vendor's: those repeat between turns on several gateways and stay inside the history.
+// and r1, r2…), never the vendor's: those repeat between turns on several gateways and stay inside the history. Two fields only
+// this loop sends on tool-end: `warn` (a success with a note: a command that exited 0 with PowerShell errors on the way) and
+// `refused: true` (with ok: false, a call refused before any question: it never ran, and the page does not count it as an error).
 //
 // Stopping: from the moment stop() or interrupt() is called nothing is sent except one `done` with stopReason 'interrupted'
 // (the page has already marked the calls as cancelled; a tool-end now would turn them into errors). That `done` goes out at
@@ -149,11 +151,12 @@ function runAgent({ spec, key, emit, protocol, ctx }) {
     return lastUsage.input + lastUsage.output + Math.ceil(pendingChars / 3) > limit * CONTEXT_RATIO;
   };
 
-  /** A call that cannot run: the page sees it fail, the model is told why. */
-  const refuse = (call, callId, message, input, title) => {
+  /** A call that cannot run: the page shows it as 未执行 (`refused`, not an error), the model is told why. `shown` / `title`: what
+   *  the call wanted, as tools.prepare glimpsed it (never what it would have written). */
+  const refuse = (call, callId, message, shown, title) => {
     em({ type: 'text-break' });
-    em({ type: 'tool', callId, name: cleanName(call.name), input: input || {}, title: title || cleanName(call.name) });
-    em({ type: 'tool-end', callId, ok: false, output: message });
+    em({ type: 'tool', callId, name: cleanName(call.name), input: shown || {}, title: title || cleanName(call.name) });
+    em({ type: 'tool-end', callId, ok: false, refused: true, output: message });
     return { id: call.id, name: call.name, output: message, isError: true };
   };
 
@@ -163,10 +166,13 @@ function runAgent({ spec, key, emit, protocol, ctx }) {
    */
   const handleCall = async (call, truncated) => {
     const callId = `c${++callSeq}`;
-    if (call.input === null) return refuse(call, callId, truncated ? TRUNCATED_ARGS : BAD_ARGS);
+    if (call.input === null) {
+      const why = truncated ? '参数被截断' : '参数不是合法 JSON';
+      return refuse(call, callId, truncated ? (tools.truncatedHint(call.name) || TRUNCATED_ARGS) : BAD_ARGS, undefined, `${cleanName(call.name)}（${why}）`);
+    }
     const p = await tools.prepare(call.name, call.input, ctx, ac.signal);
     if (stopped) return null;
-    if (!p.ok) return refuse(call, callId, p.error);
+    if (!p.ok) return refuse(call, callId, p.error, p.display, p.title);
 
     // The same read again and again (a model going in circles) is cut short; calls whose result changes are not counted.
     if (REPEAT_TOOLS.has(call.name)) {
@@ -208,6 +214,7 @@ function runAgent({ spec, key, emit, protocol, ctx }) {
     if (stopped) return null;
     const end = { type: 'tool-end', callId, ok: !!out.ok, output: out.display };
     if (typeof out.exitCode === 'number') end.exitCode = out.exitCode;
+    if (out.ok && typeof out.warn === 'string' && out.warn) end.warn = out.warn; // exit 0 with errors on the way: the page shows 成功 · 有错误输出
     em(end);
     const res = { id: call.id, name: call.name, output: out.output, isError: !out.ok };
     if (out.image) res.image = out.image;
